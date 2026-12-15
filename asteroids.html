@@ -1,0 +1,438 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Asteroid tunnel</title>
+<meta name="claude:search" content="A red/blue 3D anaglyph arcade game: fly a ship down a spiralling tunnel, steering up, down, left and right while asteroids come at you out of the dark. Shoot them apart or dodge them. Big rocks split into smaller ones. Plays with a USB NES-style gamepad (D-pad moves, A fires, Start pauses) or the keyboard. Score, lives and levels that speed up.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&family=Inter+Tight:wght@700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="css/demo.css">
+</head>
+<body>
+<canvas class="stage" id="stage"></canvas>
+
+<div class="ui hidden" id="ui">
+  <h1>Asteroid tunnel</h1>
+  <p>Dodge or blast the asteroids coming down the tunnel. Big rocks take two hits and split.</p>
+  <p><b>Gamepad:</b> D-pad move · A fire · Start pause · Select this panel<br>
+     <b>Keyboard:</b> arrows move · Z or Space fire · Enter pause · H this panel</p>
+  <div id="controls"></div>
+  <div class="row">
+    <button class="btn" id="fs" type="button">Full screen</button>
+    <button class="btn" id="hide" type="button">Hide panel</button>
+  </div>
+  <div class="row"><a class="btn" href="gamepad.html">Gamepad setup</a><a class="btn" href="calibration.html">Calibrate</a><a class="btn" href="index.html">All demos</a></div>
+</div>
+<div class="err" id="err"><p>WebGL is not available in this browser, so this game can't run.</p></div>
+
+<script src="js/settings.js"></script>
+<script src="js/gamepad.js"></script>
+<script src="js/demo.js"></script>
+<script>
+{
+  const G = window.GamepadInput;
+  const R = 3.4;          // tunnel radius
+  const MOVE_R = 2.5;     // how far the ship can go from the centre
+  const SHIP_Z = 4.5;     // ship's distance in front of the camera
+  const ZFAR = 70;        // asteroids appear here
+  const RING_GAP = 3, RING_N = 20, RINGS = Math.ceil(ZFAR / RING_GAP) + 1;
+  const BULLET_SPEED = 60, FIRE_GAP = 0.13, LIVES = 3;
+  const BEST_KEY = 'anaglyph.asteroids.best';
+
+  // ---- little vector helpers ----
+  const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  const norm = a => { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+  const LIGHT = norm([0.45, 0.8, -0.55]);
+  const rnd = (a, b) => a + Math.random() * (b - a);
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+  // ---- asteroid mesh: a lumpy icosahedron ----
+  const PHI = (1 + Math.sqrt(5)) / 2;
+  const ICO_V = [[-1, PHI, 0], [1, PHI, 0], [-1, -PHI, 0], [1, -PHI, 0], [0, -1, PHI], [0, 1, PHI], [0, -1, -PHI], [0, 1, -PHI], [PHI, 0, -1], [PHI, 0, 1], [-PHI, 0, -1], [-PHI, 0, 1]].map(norm);
+  const ICO_F = [[0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11], [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8], [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9], [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1]];
+
+  // ---- ship mesh (local: x right, y up, z forward) ----
+  const SHIP_V = [[0, 0, 0.62], [-0.52, 0.03, -0.28], [0.52, 0.03, -0.28], [0, 0.22, -0.24], [0, -0.13, -0.24], [0, 0.46, -0.34], [0, 0.16, 0.0]];
+  const SHIP_FIN = [3, 6, 5];   // tail fin, drawn flat on top of the hull
+  const SHIP_F = [[0, 1, 3], [0, 3, 2], [0, 4, 1], [0, 2, 4], [1, 4, 2, 3]];
+
+  // ---- game state ----
+  let state = 'title';      // title | play | paused | over
+  let ship, rocks, shots, sparks, score, lives, level, playTime, spawnT, fireT, invuln, shake, flash, dist, wing;
+  let best = +localStorage.getItem(BEST_KEY) || 0, newBest = false;
+  let cam = [0, 0.35], input = { x: 0, y: 0, pressed: {} }, time = 0;
+
+  function reset() {
+    ship = { x: 0, y: -0.3, vx: 0, vy: 0 };
+    rocks = []; shots = []; sparks = [];
+    score = 0; lives = LIVES; level = 1; playTime = 0; spawnT = 1.2; fireT = 0; invuln = 1.5; shake = 0; flash = 0; wing = 1;
+    newBest = false;
+  }
+  reset(); dist = 0;
+
+  function makeRock(r, x, y, z) {
+    const verts = ICO_V.map(v => { const k = r * rnd(0.72, 1.18); return [v[0] * k, v[1] * k, v[2] * k]; });
+    return {
+      x, y, z, r, verts, vx: rnd(-0.4, 0.4), vy: rnd(-0.4, 0.4), vz: -rnd(0, 0.8 + level * 0.5),
+      ax: rnd(0, 6), ay: rnd(0, 6), sx: rnd(-1.5, 1.5), sy: rnd(-1.5, 1.5),
+      hp: r > 0.75 ? 2 : 1, hit: 0, shade: rnd(0.7, 1),
+    };
+  }
+  function spawnRock() {
+    const u = Math.random();
+    const r = u < 0.55 ? rnd(0.85, 1.15) : u < 0.85 ? rnd(0.5, 0.65) : rnd(0.3, 0.38);
+    let x, y;
+    if (Math.random() < 0.45) { x = ship.x + rnd(-0.5, 0.5); y = ship.y + rnd(-0.5, 0.5); }
+    else { const a = rnd(0, 6.283), d = Math.sqrt(Math.random()) * (R - r - 0.2); x = Math.cos(a) * d; y = Math.sin(a) * d; }
+    const lim = R - r - 0.1, l = Math.hypot(x, y);
+    if (l > lim) { x *= lim / l; y *= lim / l; }
+    rocks.push(makeRock(r, x, y, ZFAR + rnd(0, 6)));
+  }
+
+  function burst(x, y, z, n, spread, bright) {
+    for (let i = 0; i < n && sparks.length < 900; i++) {
+      const a = rnd(0, 6.283), b = Math.acos(rnd(-1, 1)), s = rnd(0.3, 1) * spread;
+      const life = rnd(0.4, 1.1);
+      sparks.push({ x, y, z, vx: Math.sin(b) * Math.cos(a) * s, vy: Math.sin(b) * Math.sin(a) * s, vz: Math.cos(b) * s, life, max: life, b: bright * rnd(0.6, 1) });
+    }
+  }
+
+  function breakRock(i) {
+    const k = rocks[i];
+    rocks.splice(i, 1);
+    burst(k.x, k.y, k.z, Math.round(18 + k.r * 40), 2 + k.r * 3, 1);
+    score += k.r > 0.75 ? 20 : k.r > 0.42 ? 50 : 100;
+    if (k.r > 0.42) {
+      for (let s = -1; s <= 1; s += 2) {
+        const c = makeRock(k.r * 0.58, k.x + s * k.r * 0.4, k.y, k.z);
+        const a = rnd(0, 6.283);
+        c.vx = Math.cos(a) * 1.8 * s; c.vy = Math.sin(a) * 1.8; c.vz = k.vz;
+        rocks.push(c);
+      }
+    }
+  }
+
+  function hurtShip() {
+    lives--; invuln = 2.2; shake = 0.5; flash = 1;
+    burst(ship.x, ship.y, SHIP_Z, 60, 3, 1);
+    G.rumble(lives > 0 ? 250 : 600, lives > 0 ? 0.7 : 1);
+    if (lives <= 0) {
+      state = 'over';
+      burst(ship.x, ship.y, SHIP_Z, 160, 5, 1);
+      if (score > best) { best = score; newBest = true; try { localStorage.setItem(BEST_KEY, String(best)); } catch (e) {} }
+    }
+  }
+
+  function toggleUI() {
+    const ui = document.getElementById('ui');
+    ui.classList.toggle('hidden');
+    if (!ui.classList.contains('hidden') && state === 'play') state = 'paused';
+  }
+
+  function update(dt, api) {
+    time += dt;
+    input = G.read();
+    const p = input.pressed;
+    if (p.select) toggleUI();
+    if (state === 'title' || state === 'over') {
+      if (p.start || p.a) { if (state === 'over' || state === 'title') reset(); state = 'play'; G.read(); return; }
+    } else if (state === 'play' && p.start) state = 'paused';
+    else if (state === 'paused' && (p.start || p.a)) { state = 'play'; document.getElementById('ui').classList.add('hidden'); }
+
+    const playing = state === 'play';
+    const speed = (playing || state === 'title' ? 11 + (level - 1) * 1.6 : state === 'over' ? 4 : 0) * api.p.gspeed;
+    const sdt = state === 'paused' ? 0 : dt;
+    dist += speed * sdt;
+
+    // ship
+    if (playing) {
+      const tx = input.x * 5.5, ty = input.y * 5.5, k = Math.min(1, dt * 10);
+      ship.vx += (tx - ship.vx) * k; ship.vy += (ty - ship.vy) * k;
+      ship.x += ship.vx * dt; ship.y += ship.vy * dt;
+      const l = Math.hypot(ship.x, ship.y);
+      if (l > MOVE_R) {
+        const nx = ship.x / l, ny = ship.y / l, out = ship.vx * nx + ship.vy * ny;
+        ship.x = nx * MOVE_R; ship.y = ny * MOVE_R;
+        if (out > 0) { ship.vx -= out * nx; ship.vy -= out * ny; }
+      }
+      playTime += dt;
+      level = 1 + Math.floor(playTime / 25);
+      invuln = Math.max(0, invuln - dt);
+
+      // fire
+      fireT -= dt;
+      if (input.a && fireT <= 0) {
+        shots.push({ x: ship.x + wing * 0.32, y: ship.y - 0.04, z: SHIP_Z + 0.3, pz: SHIP_Z });
+        wing = -wing; fireT = FIRE_GAP;
+      }
+      // spawn
+      spawnT -= dt * api.p.gspeed;
+      if (spawnT <= 0) { spawnRock(); spawnT = Math.max(0.28, 1.15 * Math.pow(0.88, level - 1)) * rnd(0.6, 1.3); }
+    } else if (state === 'title') {
+      // a few rocks drift by behind the title
+      spawnT -= dt;
+      if (spawnT <= 0 && rocks.length < 8) { spawnRock(); spawnT = rnd(0.8, 1.6); }
+    }
+    shake = Math.max(0, shake - dt); flash = Math.max(0, flash - dt * 2.5);
+
+    // camera follows the ship loosely, sitting a little above it
+    const ck = Math.min(1, dt * 6);
+    cam[0] += (ship.x * 0.8 - cam[0]) * ck;
+    cam[1] += (ship.y * 0.85 + 0.6 - cam[1]) * ck;
+
+    if (!sdt) return;
+
+    // shots
+    for (const s of shots) { s.pz = s.z; s.z += BULLET_SPEED * sdt; }
+    shots = shots.filter(s => s.z < ZFAR + 5 && !s.dead);
+
+    // rocks
+    for (let i = rocks.length - 1; i >= 0; i--) {
+      const k = rocks[i];
+      k.x += k.vx * sdt; k.y += k.vy * sdt; k.z += (k.vz - speed) * sdt;
+      k.ax += k.sx * sdt; k.ay += k.sy * sdt; k.hit = Math.max(0, k.hit - sdt * 6);
+      const l = Math.hypot(k.x, k.y), lim = R - k.r * 0.9;
+      if (l > lim) {
+        const nx = k.x / l, ny = k.y / l, out = k.vx * nx + k.vy * ny;
+        k.x = nx * lim; k.y = ny * lim;
+        if (out > 0) { k.vx -= 2 * out * nx; k.vy -= 2 * out * ny; }
+      }
+      if (k.z < 0.6) { rocks.splice(i, 1); continue; }
+      // shots: test the stretch each shot covered this frame
+      for (const s of shots) {
+        if (s.dead) continue;
+        if (k.z + k.r < s.pz - (speed + 2) * sdt || k.z - k.r > s.z) continue;
+        if (Math.hypot(s.x - k.x, s.y - k.y) > k.r * 0.95 + 0.08) continue;
+        s.dead = true;
+        burst(s.x, s.y, k.z - k.r * 0.8, 6, 1.5, 0.8);
+        if (--k.hp <= 0) { breakRock(i); break; }
+        k.hit = 1;
+      }
+      if (!rocks[i] || rocks[i] !== k) continue;
+      // ship
+      if (playing && invuln <= 0 && Math.abs(k.z - SHIP_Z) < k.r * 0.8 + 0.3 && Math.hypot(k.x - ship.x, k.y - ship.y) < k.r * 0.85 + 0.32) {
+        rocks.splice(i, 1);
+        burst(k.x, k.y, k.z, 30, 3, 1);
+        hurtShip();
+      }
+    }
+
+    // sparks drift with the world
+    for (const s of sparks) {
+      s.x += s.vx * sdt; s.y += s.vy * sdt; s.z += (s.vz - speed * 0.85) * sdt; s.life -= sdt;
+    }
+    sparks = sparks.filter(s => s.life > 0 && s.z > 0.5);
+
+    // engine trail
+    if (playing && Math.random() < sdt * 40) {
+      sparks.push({ x: ship.x + rnd(-0.05, 0.05), y: ship.y + rnd(-0.04, 0.06), z: SHIP_Z - 0.3, vx: rnd(-0.2, 0.2), vy: rnd(-0.2, 0.2), vz: speed * 0.6, life: 0.25, max: 0.25, b: 0.7 });
+    }
+  }
+
+  // ---- drawing ----
+  function fogOf(z) { return clamp((ZFAR - z) / (ZFAR * 0.45), 0, 1); }
+
+  function drawTunnel(x, eye, api, P) {
+    const off = dist % RING_GAP, base = Math.floor(dist / RING_GAP);
+    const pts = [];
+    for (let i = 0; i < RINGS; i++) {
+      const z = (i + 1) * RING_GAP - off, id = base + i + 1, ring = [];
+      for (let j = 0; j < RING_N; j++) {
+        const a = j / RING_N * 6.283 + id * 0.07;
+        ring.push(P(Math.cos(a) * R, Math.sin(a) * R, z));
+      }
+      pts.push({ z, id, ring });
+    }
+    const tb = api.p.tunnel;
+    x.lineJoin = 'round';
+    // spiral lines along the tunnel
+    for (let j = 0; j < RING_N; j++) {
+      for (let i = 0; i < RINGS - 1; i++) {
+        const a = pts[i], b = pts[i + 1];
+        const g = Math.round(150 * tb * fogOf(b.z));
+        if (g < 2) continue;
+        x.strokeStyle = `rgb(${g},${g},${g})`; x.lineWidth = Math.max(0.6, a.ring[j][2] * 0.012);
+        x.beginPath(); x.moveTo(a.ring[j][0], a.ring[j][1]); x.lineTo(b.ring[j][0], b.ring[j][1]); x.stroke();
+      }
+    }
+    // rings, every fourth one brighter
+    for (const r of pts) {
+      const g = Math.round((r.id % 4 === 0 ? 255 : 120) * tb * fogOf(r.z));
+      if (g < 2) continue;
+      x.strokeStyle = `rgb(${g},${g},${g})`; x.lineWidth = Math.max(0.6, r.ring[0][2] * (r.id % 4 === 0 ? 0.03 : 0.014));
+      x.beginPath();
+      r.ring.forEach((q, j) => j ? x.lineTo(q[0], q[1]) : x.moveTo(q[0], q[1]));
+      x.closePath(); x.stroke();
+    }
+  }
+
+  // Shade and draw a convex mesh already in world space. faces: index lists. centre: [x,y,z].
+  function drawMesh(x, wv, faces, centre, P, bright, camPos, edge) {
+    const sv = wv.map(v => P(v[0], v[1], v[2]));
+    for (const f of faces) {
+      const a = wv[f[0]], b = wv[f[1]], c = wv[f[2]];
+      let n = norm(cross(sub(b, a), sub(c, a)));
+      const fc = [0, 1, 2].map(k => f.reduce((s, i) => s + wv[i][k], 0) / f.length);
+      if (dot(n, sub(fc, centre)) < 0) n = [-n[0], -n[1], -n[2]];
+      if (dot(n, sub(fc, camPos)) >= 0) continue;   // facing away
+      const g = Math.round(255 * clamp(bright * (0.22 + 0.78 * Math.max(0, dot(n, LIGHT))), 0, 1));
+      x.fillStyle = x.strokeStyle = `rgb(${g},${g},${g})`;
+      x.beginPath();
+      f.forEach((i, j) => j ? x.lineTo(sv[i][0], sv[i][1]) : x.moveTo(sv[i][0], sv[i][1]));
+      x.closePath(); x.fill();
+      if (edge) { const e = Math.min(255, g + edge); x.strokeStyle = `rgb(${e},${e},${e})`; x.lineWidth = 1.5; } else x.lineWidth = 1;
+      x.stroke();
+    }
+    return sv;
+  }
+
+  function rockWorld(k) {
+    const ca = Math.cos(k.ax), sa = Math.sin(k.ax), cb = Math.cos(k.ay), sb = Math.sin(k.ay);
+    return k.verts.map(v => {
+      const y1 = v[1] * ca - v[2] * sa, z1 = v[1] * sa + v[2] * ca;
+      const x2 = v[0] * cb + z1 * sb, z2 = -v[0] * sb + z1 * cb;
+      return [k.x + x2, k.y + y1, k.z + z2];
+    });
+  }
+  function shipWorld() {
+    const roll = -ship.vx * 0.09, pitch = ship.vy * 0.04 - 0.16;   // nose a little down so the top shows
+    const cr = Math.cos(roll), sr = Math.sin(roll), cp = Math.cos(pitch), sp = Math.sin(pitch);
+    return SHIP_V.map(v => {
+      const x1 = v[0] * cr - v[1] * sr, y1 = v[0] * sr + v[1] * cr;
+      const y2 = y1 * cp + v[2] * sp, z2 = -y1 * sp + v[2] * cp;
+      return [ship.x + x1, ship.y + y2, SHIP_Z + z2];
+    });
+  }
+
+  function text(x, s, px, y, size, g, align, pop) {
+    x.font = `700 ${size}px "Inter Tight", Inter, system-ui, sans-serif`;
+    x.textAlign = align || 'center'; x.textBaseline = 'middle';
+    x.fillStyle = `rgb(${g},${g},${g})`;
+    x.fillText(s, px + (pop || 0), y);
+  }
+
+  function drawHUD(x, eye, api) {
+    const W = api.w, H = api.h, m = Math.max(14, H * 0.03), fs = Math.max(16, Math.min(28, H * 0.035));
+    if (state !== 'title') {
+      text(x, 'SCORE ' + String(score).padStart(6, '0'), m, m + fs / 2, fs, 230, 'left');
+      text(x, 'LEVEL ' + level, W / 2, m + fs / 2, fs, 170, 'center');
+      for (let i = 0; i < Math.max(0, lives); i++) {
+        const cx = W - m - fs * 0.6 - i * fs * 1.5, cy = m + fs / 2;
+        x.fillStyle = '#e0e0e0';
+        x.beginPath(); x.moveTo(cx, cy - fs * 0.5); x.lineTo(cx + fs * 0.6, cy + fs * 0.45); x.lineTo(cx, cy + fs * 0.2); x.lineTo(cx - fs * 0.6, cy + fs * 0.45); x.closePath(); x.fill();
+      }
+    }
+    const pop = -eye * Math.max(3, H * 0.006);   // big words float a little in front of the screen
+    const big = Math.min(W * 0.09, H * 0.12), small = Math.max(16, Math.min(26, H * 0.032));
+    const pad = input.pads && input.pads.length;
+    if (state === 'title') {
+      text(x, 'ASTEROID TUNNEL', W / 2, H * 0.36, big, 255, 'center', pop);
+      text(x, 'Dodge them or blast them', W / 2, H * 0.36 + big * 0.85, small, 190);
+      const blink = Math.floor(time * 2) % 2 === 0 ? 255 : 140;
+      text(x, pad ? 'Press START or A' : 'Press Enter or Z  ·  press a pad button to wake your gamepad', W / 2, H * 0.62, small * 1.1, blink);
+      text(x, 'D-pad / arrows move   ·   A / Z / Space fire   ·   Start / Enter pause   ·   Select / H settings', W / 2, H * 0.62 + small * 2, small * 0.8, 150);
+      text(x, 'Best ' + best + (pad ? '   ·   Gamepad ready' : ''), W / 2, H - m - small, small * 0.8, 130);
+    } else if (state === 'paused') {
+      text(x, 'PAUSED', W / 2, H * 0.42, big * 0.8, 255, 'center', pop);
+      text(x, 'Start or A to carry on  ·  Select for settings', W / 2, H * 0.42 + big * 0.75, small, 180);
+    } else if (state === 'over') {
+      text(x, 'GAME OVER', W / 2, H * 0.38, big, 255, 'center', pop);
+      text(x, (newBest ? 'New best! ' : '') + 'Score ' + score + '   ·   Best ' + best, W / 2, H * 0.38 + big * 0.85, small * 1.1, 220);
+      if (Math.floor(time * 2) % 2 === 0) text(x, 'Press START to fly again', W / 2, H * 0.62, small * 1.1, 230);
+    }
+  }
+
+  function draw(x, eye, api) {
+    const sh = shake > 0 ? shake * 0.12 : 0;
+    const cx = cam[0] + rnd(-sh, sh), cy = cam[1] + rnd(-sh, sh);
+    const P = (a, b, c) => api.project(a - cx, b - cy, c, eye);
+    const camPos = [cx, cy, 0];
+
+    drawTunnel(x, eye, api, P);
+
+    // painter's order: far things first
+    const items = [];
+    for (const k of rocks) items.push({ z: k.z, k });
+    for (const s of shots) items.push({ z: s.z, s });
+    for (const s of sparks) items.push({ z: s.z, p: s });
+    const showShip = state === 'play' || state === 'paused';
+    if (showShip && !(invuln > 0 && Math.floor(time * 14) % 2)) items.push({ z: SHIP_Z, ship: true });
+    items.sort((a, b) => b.z - a.z);
+
+    // aiming marks ahead of the ship
+    if (showShip) {
+      for (const [dz, sz, g] of [[14, 0.32, 150], [8, 0.2, 200]]) {
+        const z = SHIP_Z + dz, a = P(ship.x - sz, ship.y + sz, z), b = P(ship.x + sz, ship.y - sz, z);
+        x.strokeStyle = `rgb(${g},${g},${g})`; x.lineWidth = 2;
+        const w = b[0] - a[0], h = b[1] - a[1], q = w * 0.3;
+        x.beginPath();
+        x.moveTo(a[0], a[1] + q); x.lineTo(a[0], a[1]); x.lineTo(a[0] + q, a[1]);
+        x.moveTo(b[0] - q, a[1]); x.lineTo(b[0], a[1]); x.lineTo(b[0], a[1] + q);
+        x.moveTo(b[0], b[1] - q); x.lineTo(b[0], b[1]); x.lineTo(b[0] - q, b[1]);
+        x.moveTo(a[0] + q, b[1]); x.lineTo(a[0], b[1]); x.lineTo(a[0], b[1] - q);
+        x.stroke();
+        void h;
+      }
+    }
+
+    x.lineCap = 'round';
+    for (const it of items) {
+      if (it.k) {
+        const k = it.k;
+        if (k.z - k.r < 0.35) continue;
+        const bright = k.shade * fogOf(k.z) + k.hit * 0.6;
+        drawMesh(x, rockWorld(k), ICO_F, [k.x, k.y, k.z], P, bright, camPos);
+      } else if (it.s) {
+        const s = it.s, a = P(s.x, s.y, s.z), b = P(s.x, s.y, Math.max(SHIP_Z, s.z - 1.6));
+        const g = Math.round(255 * Math.max(0.3, fogOf(s.z)));
+        x.strokeStyle = `rgb(${g},${g},${g})`; x.lineWidth = Math.max(1.5, a[2] * 0.05);
+        x.beginPath(); x.moveTo(a[0], a[1]); x.lineTo(b[0], b[1]); x.stroke();
+      } else if (it.p) {
+        const s = it.p, a = P(s.x, s.y, s.z);
+        const g = Math.round(255 * s.b * (s.life / s.max) * fogOf(s.z));
+        if (g < 3) continue;
+        const r = clamp(a[2] * 0.03, 0.8, 6);
+        x.fillStyle = `rgb(${g},${g},${g})`;
+        x.fillRect(a[0] - r, a[1] - r, r * 2, r * 2);
+      } else if (it.ship) {
+        const sw = shipWorld();
+        const sv = drawMesh(x, sw, SHIP_F, [ship.x, ship.y, SHIP_Z], P, 0.95, camPos, 90);
+        x.fillStyle = '#9a9a9a'; x.strokeStyle = '#eee'; x.lineWidth = 1.5;
+        x.beginPath(); SHIP_FIN.forEach((i, j) => j ? x.lineTo(sv[i][0], sv[i][1]) : x.moveTo(sv[i][0], sv[i][1])); x.closePath(); x.fill(); x.stroke();
+        const e = P(ship.x, ship.y + 0.02, SHIP_Z - 0.27), fl = 0.7 + 0.3 * Math.sin(time * 40);
+        const r = e[2] * 0.075 * fl;
+        const grd = x.createRadialGradient(e[0], e[1], 0, e[0], e[1], r * 2.2);
+        grd.addColorStop(0, '#fff'); grd.addColorStop(0.35, 'rgba(255,255,255,.7)'); grd.addColorStop(1, 'rgba(255,255,255,0)');
+        x.fillStyle = grd; x.beginPath(); x.arc(e[0], e[1], r * 2.2, 0, 6.283); x.fill();
+      }
+    }
+
+    if (flash > 0) { x.fillStyle = `rgba(255,255,255,${flash * 0.35})`; x.fillRect(0, 0, api.w, api.h); }
+    drawHUD(x, eye, api);
+  }
+
+  Demo.run({
+    key: 'asteroids',
+    static: true,
+    defaults: { conv: 5 },
+    controls: [
+      { id: 'gspeed', label: 'Game speed', min: 0.5, max: 1.5, step: 0.05, value: 1, fmt: v => Math.round(v * 100) + '%' },
+      { id: 'tunnel', label: 'Tunnel brightness', min: 0, max: 1, step: 0.05, value: 0.55, fmt: v => Math.round(v * 100) + '%' },
+    ],
+    update, draw,
+  });
+
+  // for tests
+  window.game = {
+    get state() { return state; }, set state(v) { state = v; },
+    get rocks() { return rocks; }, get ship() { return ship; }, get shots() { return shots; },
+    get score() { return score; }, get lives() { return lives; },
+    reset, spawnRock,
+  };
+}
+</script>
+</body>
+</html>

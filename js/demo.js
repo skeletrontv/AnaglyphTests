@@ -11,6 +11,7 @@
 //     init(api),                           // optional, once
 //     update(dt, api),                     // optional, every frame (skipped while paused)
 //     draw(ctx, eye, api),                 // per eye: eye = -1 left, +1 right
+//     defaults: { conv: 5 },               // optional starting values for the shared sliders
 //   });
 //
 // api gives: w, h (CSS px), p (slider values), t (seconds), canvas,
@@ -90,6 +91,8 @@ void main(){
       { id: 'conv', label: 'Screen depth (things nearer than this pop out)', min: 1.5, max: 12, step: 0.1, value: 4, fmt: v => v.toFixed(1) },
       { id: 'quality', label: 'Resolution', min: 0.3, max: 1, step: 0.05, value: 1, fmt: v => Math.round(v * 100) + '%' },
     ].concat(demo.controls || []);
+    // a demo can change the shared sliders' starting values: defaults: { conv: 5 }
+    for (const c of controls) if (demo.defaults && c.id in demo.defaults) c.value = demo.defaults[c.id];
     const KEY = 'anaglyph.demo.' + demo.key;
     const p = {};
     let saved = {};

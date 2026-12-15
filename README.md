@@ -13,6 +13,9 @@ Red/cyan (or red/blue) 3D anaglyph experiments that run straight in the browser.
 - `wireframes.html` – spinning wireframe shapes at several depths; drag to spin
 - `centerpiece.html` – one big shape mid-screen: self-solving puzzle cube (wire or solid), globe, geodesic sphere, tesseract, torus knot, double helix
 - `paint.html` – draw strokes that hang at different depths (scroll / `[` `]` to change depth)
+- `asteroids.html` – game: steer a ship in X/Y down a tunnel, shoot or dodge asteroids. Big rocks take two hits and split. Score, lives, levels that speed up, best score saved
+- `gamepad.html` – gamepad setup: shows connected pads, lights up an NES pad drawing, maps Up/Down/Left/Right/A/B/Select/Start one by one, raw button/axis readout, test area, rumble test
+- `js/gamepad.js` – shared gamepad + keyboard input; mappings saved per pad in `localStorage` (`anaglyph.gamepad.v1`). Handles D-pads reported as buttons, as two axes, or as one 8-way hat axis
 - `js/demo.js` + `css/demo.css` – scaffold for 2D demos: draw each eye in greyscale on a canvas, and a WebGL pass tints, balances and ghost-cancels them
 - `js/settings.js` – shared settings, saved in `localStorage` (`anaglyph.settings.v1`)
 
@@ -25,6 +28,12 @@ Each eye gets its own greyscale image. The left image is multiplied by the left 
 Open `index.html`, or serve the folder (`python3 -m http.server`) so `localStorage` is shared between pages on every browser.
 
 Tunnel keys: `H` hide panel, `Space` pause, `F` full screen.
+
+Asteroid tunnel controls: D-pad / arrows move, A / `Z` / `Space` fire, Start / `Enter` pause, Select / `H` settings panel, `F` full screen.
+
+## Gamepads
+
+Browsers only list a pad after a button on it is pressed while the page is open, and some only allow gamepads on secure pages (`localhost`, `file://` or `https://`). Browsers remap pads they recognise to the "standard" layout, which works with no setup. Most cheap USB NES pads aren't recognised, so the default for those is a guess (D-pad on axes 0/1, A = button 1, B = 0, Select = 8, Start = 9); run **Map all buttons** on `gamepad.html` once and the game uses that mapping from then on.
 
 ## Ghost cancellation
 
