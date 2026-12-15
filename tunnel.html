@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Anaglyph tunnel</title>
-<meta name="claude:search" content="A full-screen red/cyan 3D anaglyph tunnel you fly through, rendered in WebGL with a separate camera for each eye. Floating rings and crystals pop out of the screen when viewed with 3D glasses. Sliders set eye separation, the screen-depth plane, speed and quality, using the lens colours from the calibration page.">
+<meta name="claude:search" content="A full-screen red/cyan 3D anaglyph tunnel you fly through, rendered in WebGL with a separate camera for each eye. Floating rings and crystals pop out of the screen when viewed with 3D glasses. Sliders set 3D strength, the screen-depth plane, speed and quality, using the lens colours from the calibration page.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&display=swap" rel="stylesheet">
 <style>
@@ -45,8 +45,8 @@ select{width:100%;min-height:44px;font:16px Inter,system-ui,sans-serif;backgroun
     <option value="3">Plain (no 3D)</option>
   </select>
 
-  <div class="f"><label for="sep">Eye separation</label><input type="range" id="sep" min="0" max="0.4" step="0.005"><output id="sepo"></output></div>
-  <div class="f"><label for="conv">Screen depth (things nearer than this pop out)</label><input type="range" id="conv" min="1" max="12" step="0.1"><output id="convo"></output></div>
+  <div class="f"><label for="depth">3D strength</label><input type="range" id="depth" min="0" max="0.08" step="0.001"><output id="deptho"></output></div>
+  <div class="f"><label for="conv">Screen depth (things nearer than this pop out)</label><input type="range" id="conv" min="1.5" max="12" step="0.1"><output id="convo"></output></div>
   <div class="f"><label for="speed">Speed</label><input type="range" id="speed" min="0" max="12" step="0.1"><output id="speedo"></output></div>
   <div class="f"><label for="twist">Twist</label><input type="range" id="twist" min="0" max="1" step="0.01"><output id="twisto"></output></div>
   <div class="f"><label for="quality">Resolution</label><input type="range" id="quality" min="0.3" max="1" step="0.05"><output id="qualityo"></output></div>
@@ -192,13 +192,15 @@ void main() {
 
   // ----- tunnel settings (separate from lens calibration) -----
   const TKEY = 'anaglyph.tunnel.v1';
-  const TDEF = { view: 0, sep: 0.12, conv: 3.5, speed: 4, twist: 0.4, quality: 0.75 };
+  const TDEF = { view: 0, depth: 0.035, conv: 3.5, speed: 4, twist: 0.4, quality: 0.75 };
   let t = Object.assign({}, TDEF);
   try { Object.assign(t, JSON.parse(localStorage.getItem(TKEY)) || {}); } catch (e) {}
   const saveT = () => { try { localStorage.setItem(TKEY, JSON.stringify(t)); } catch (e) {} };
+  delete t.sep;   // older saves used a raw eye separation
+  t.conv = Math.max(1.5, t.conv);
   let lens = AS.load();
 
-  const fmt = { sep: v => v.toFixed(3), conv: v => v.toFixed(1), speed: v => v.toFixed(1), twist: v => v.toFixed(2), quality: v => Math.round(v * 100) + '%' };
+  const fmt = { depth: v => Math.round(v * 100) + '%', conv: v => v.toFixed(1), speed: v => v.toFixed(1), twist: v => v.toFixed(2), quality: v => Math.round(v * 100) + '%' };
   for (const k of Object.keys(fmt)) {
     $(k).value = t[k]; $(k + 'o').textContent = fmt[k](+t[k]);
     $(k).addEventListener('input', e => { t[k] = +e.target.value; $(k + 'o').textContent = fmt[k](t[k]); saveT(); if (k === 'quality') resize(); });
@@ -239,6 +241,8 @@ void main() {
   window.addEventListener('resize', resize);
   resize();
 
+  const FL = 1.1;   // must match fl in the shader
+
   // ----- animation -----
   const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
   let paused = reduced, z = 0, time = 0, last = performance.now();
@@ -249,7 +253,10 @@ void main() {
     gl.uniform2f(U.uRes, canvas.width, canvas.height);
     gl.uniform1f(U.uZ, z);
     gl.uniform1f(U.uTime, time);
-    gl.uniform1f(U.uSep, t.sep);
+    // 3D strength = how far apart the eyes' images are for things at infinity, as a
+    // fraction of screen height. Deriving the eye separation from it keeps the tunnel
+    // fusable whatever the screen depth is set to.
+    gl.uniform1f(U.uSep, t.depth * t.conv / FL);
     gl.uniform1f(U.uConv, t.conv);
     gl.uniform1f(U.uTwist, t.twist);
     gl.uniform3fv(U.uColL, c.L);
