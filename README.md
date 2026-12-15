@@ -9,11 +9,15 @@ Red/cyan (or red/blue) 3D anaglyph experiments that run straight in the browser.
   3. Brightness balance between the eyes
   4. Depth check: pop-out tiles plus a random-dot stereogram
 - `tunnel.html` – WebGL ray-marched tunnel, rendered once per eye with off-axis stereo cameras
+- `starfield.html` – stars streaming toward you; pointer steers
+- `wireframes.html` – spinning wireframe shapes at several depths; drag to spin
+- `paint.html` – draw strokes that hang at different depths (scroll / `[` `]` to change depth)
+- `js/demo.js` + `css/demo.css` – scaffold for 2D demos: draw each eye in greyscale on a canvas, and a WebGL pass tints, balances and ghost-cancels them
 - `js/settings.js` – shared settings, saved in `localStorage` (`anaglyph.settings.v1`)
 
 ## How the colour mixing works
 
-Each eye gets its own greyscale image. The left image is multiplied by the left lens colour, the right image by the right lens colour, and the two are added. With the default red `(255,0,0)` and cyan `(0,255,255)` the eyes never share a channel. The calibration page lets you change those colours and the per-eye brightness, and every demo reads them.
+Each eye gets its own greyscale image. The left image is multiplied by the left lens colour, the right image by the right lens colour, and the two are added. The default is red `(255,0,0)` / blue `(0,0,255)` with brightness balance L 37% / R 45%; a Red / Cyan preset is also there. With pure primaries the eyes never share a channel. The calibration page lets you change those colours and the per-eye brightness, and every demo reads them.
 
 ## Running locally
 

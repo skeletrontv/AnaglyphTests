@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Depth paint</title>
+<meta name="claude:search" content="A drawing toy for red/blue 3D anaglyph glasses: paint strokes that float at different depths in front of or behind the screen. Scroll or use the bracket keys to change brush depth; undo and clear are in the panel. Strokes are kept in this browser.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="css/demo.css">
+</head>
+<body>
+<canvas class="stage" id="stage"></canvas>
+
+<div class="ui" id="ui">
+  <h1>Depth paint</h1>
+  <p>Draw with the mouse or a finger. Each stroke stays at the depth you painted it, so build a scene layer by layer.</p>
+  <div id="controls"></div>
+  <div class="row">
+    <button class="btn" id="undo" type="button">Undo</button>
+    <button class="btn" id="clear" type="button">Clear</button>
+    <button class="btn" id="fs" type="button">Full screen</button>
+    <button class="btn" id="hide" type="button">Hide panel</button>
+  </div>
+  <div class="row"><a class="btn" href="calibration.html">Calibrate</a><a class="btn" href="index.html">All demos</a></div>
+</div>
+<div class="hint">Scroll or [ ] = brush depth · Ctrl+Z undo · H panel</div>
+<div class="err" id="err"><p>WebGL is not available in this browser, so this demo can't run.</p></div>
+
+<script src="js/settings.js"></script>
+<script src="js/demo.js"></script>
+<script>
+{
+  const KEY = 'anaglyph.paint.strokes';
+  let strokes = [], hadSaved = false;
+  try { const raw = localStorage.getItem(KEY); hadSaved = raw != null; strokes = JSON.parse(raw) || []; } catch (e) {}
+  if (!Array.isArray(strokes)) strokes = [];
+  const saveStrokes = () => { try { localStorage.setItem(KEY, JSON.stringify(strokes)); } catch (e) {} };
+
+  let cur = null, hover = null, api = null;
+  const stage = document.getElementById('stage');
+
+  // screen point at depth z -> world point (as seen from between the eyes)
+  function toWorld(sx, sy, z) {
+    const f = api.h * Demo.FL;
+    return [(sx - api.w / 2) / f * z, -(sy - api.h / 2) / f * z];
+  }
+  const r2 = v => Math.round(v * 1000) / 1000;
+
+  stage.addEventListener('pointerdown', e => {
+    stage.setPointerCapture(e.pointerId);
+    const z = api.p.brushZ, [x, y] = toWorld(e.clientX, e.clientY, z);
+    cur = { z, w: r2(api.p.brush / (api.h * Demo.FL) * z), shade: api.p.shade, pts: [[r2(x), r2(y)]] };
+    strokes.push(cur);
+  });
+  stage.addEventListener('pointermove', e => {
+    hover = [e.clientX, e.clientY];
+    if (!cur) return;
+    const [x, y] = toWorld(e.clientX, e.clientY, cur.z);
+    const last = cur.pts[cur.pts.length - 1];
+    if (Math.hypot(x - last[0], y - last[1]) > cur.w * 0.25) cur.pts.push([r2(x), r2(y)]);
+  });
+  const end = () => { if (cur) { cur = null; saveStrokes(); } };
+  stage.addEventListener('pointerup', end);
+  stage.addEventListener('pointercancel', end);
+  stage.addEventListener('pointerleave', () => { hover = null; });
+
+  function setDepth(z) {
+    const el = document.getElementById('c-brushZ');
+    z = Math.min(+el.max, Math.max(+el.min, z));
+    api.p.brushZ = Math.round(z * 10) / 10;
+    el.value = api.p.brushZ;
+    el.dispatchEvent(new Event('input'));
+  }
+  stage.addEventListener('wheel', e => { e.preventDefault(); setDepth(api.p.brushZ * Math.exp(e.deltaY * 0.001)); }, { passive: false });
+  function undo() { strokes.pop(); saveStrokes(); }
+  document.getElementById('undo').addEventListener('click', undo);
+  document.getElementById('clear').addEventListener('click', () => { strokes = []; saveStrokes(); });
+
+  function drawStroke(x, s, eye) {
+    const g = Math.round(255 * (s.shade ?? 1));
+    x.strokeStyle = x.fillStyle = `rgb(${g},${g},${g})`;
+    const pts = s.pts.map(p => api.project(p[0], p[1], s.z, eye));
+    x.lineWidth = Math.max(1, s.w * pts[0][2]);
+    if (pts.length === 1) { x.beginPath(); x.arc(pts[0][0], pts[0][1], x.lineWidth / 2, 0, 6.283); x.fill(); return; }
+    x.beginPath(); x.moveTo(pts[0][0], pts[0][1]);
+    for (let i = 1; i < pts.length; i++) x.lineTo(pts[i][0], pts[i][1]);
+    x.stroke();
+  }
+
+  api = Demo.run({
+    key: 'paint',
+    static: true,
+    controls: [
+      { id: 'brushZ', label: 'Brush depth (scroll wheel or [ ] keys; small = near you)', min: 1.5, max: 14, step: 0.1, value: 3, fmt: v => v.toFixed(1) },
+      { id: 'brush', label: 'Brush size', min: 2, max: 40, step: 1, value: 10 },
+      { id: 'shade', label: 'Brightness', min: 0.2, max: 1, step: 0.05, value: 1, fmt: v => Math.round(v * 100) + '%' },
+    ],
+    onKey(e) {
+      if (e.key === '[') setDepth(api.p.brushZ / 1.1);
+      else if (e.key === ']') setDepth(api.p.brushZ * 1.1);
+      else if ((e.ctrlKey || e.metaKey) && (e.key === 'z' || e.key === 'Z')) { e.preventDefault(); undo(); }
+    },
+    draw(x, eye, a) {
+      // dotted grid at screen depth (zero parallax) as a reference plane
+      x.fillStyle = 'rgb(70,70,70)';
+      for (let gx = 24; gx < a.w; gx += 48) for (let gy = 24; gy < a.h; gy += 48) x.fillRect(gx - 1, gy - 1, 2, 2);
+      x.lineCap = 'round'; x.lineJoin = 'round';
+      // far strokes first so near ones cover them
+      const order = strokes.slice().sort((p, q) => q.z - p.z);
+      for (const s of order) drawStroke(x, s, eye);
+      // brush cursor: a ring floating at the brush depth
+      if (hover && !cur) {
+        const [wx, wy] = toWorld(hover[0], hover[1], a.p.brushZ);
+        const [sx, sy] = a.project(wx, wy, a.p.brushZ, eye);
+        x.strokeStyle = 'rgb(200,200,200)'; x.lineWidth = 2;
+        x.beginPath(); x.arc(sx, sy, Math.max(6, a.p.brush / 2 + 4), 0, 6.283); x.stroke();
+      }
+    },
+  });
+  // sample drawing on first visit so the page opens with something in 3D
+  if (!hadSaved && strokes.length === 0) {
+    const ring = (z, r, n, shade) => {
+      const pts = [];
+      for (let i = 0; i <= n; i++) { const t = i / n * 6.283; pts.push([r2(Math.cos(t) * r), r2(Math.sin(t) * r)]); }
+      strokes.push({ z, w: r2(10 / (api.h * Demo.FL) * z), shade, pts });
+    };
+    ring(10, 3.2, 80, 0.5); ring(6, 1.6, 60, 0.7); ring(3.5, 0.75, 50, 0.85); ring(2.2, 0.32, 40, 1);
+  }
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Star warp</title>
+<meta name="claude:search" content="A red/blue 3D anaglyph starfield that streams toward you, with near stars popping out of the screen. Move the pointer to steer. Sliders set speed, number of stars, streak length and 3D strength; colours come from the calibration page.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="css/demo.css">
+</head>
+<body>
+<canvas class="stage" id="stage"></canvas>
+
+<div class="ui" id="ui">
+  <h1>Star warp</h1>
+  <p>Stars stream toward you; near ones fly out of the screen. Move the pointer to steer.</p>
+  <div id="controls"></div>
+  <div class="row">
+    <button class="btn" id="pause" type="button">Pause</button>
+    <button class="btn" id="fs" type="button">Full screen</button>
+    <button class="btn" id="hide" type="button">Hide panel</button>
+  </div>
+  <div class="row"><a class="btn" href="calibration.html">Calibrate</a><a class="btn" href="index.html">All demos</a></div>
+</div>
+<div class="hint">H panel · Space pause · F full screen</div>
+<div class="err" id="err"><p>WebGL is not available in this browser, so this demo can't run.</p></div>
+
+<script src="js/settings.js"></script>
+<script src="js/demo.js"></script>
+<script>
+{
+  const ZMAX = 40, ZMIN = 0.25;
+  let stars = [], steer = [0, 0], aim = [0, 0];
+  function spawn(s, far) {
+    s.x = (Math.random() * 2 - 1) * 6;
+    s.y = (Math.random() * 2 - 1) * 4;
+    s.z = far ? ZMAX * (0.6 + Math.random() * 0.4) : ZMIN + Math.random() * (ZMAX - ZMIN);
+    s.b = 0.5 + Math.random() * 0.5;           // own brightness
+    return s;
+  }
+  function fill(n) {
+    while (stars.length < n) stars.push(spawn({}, false));
+    stars.length = n;
+  }
+  addEventListener('pointermove', e => {
+    aim = [(e.clientX / innerWidth - 0.5) * 2, (e.clientY / innerHeight - 0.5) * 2];
+  });
+  Demo.run({
+    key: 'stars',
+    controls: [
+      { id: 'speed', label: 'Speed', min: 0, max: 30, step: 0.5, value: 8, fmt: v => v.toFixed(1) },
+      { id: 'count', label: 'Stars', min: 200, max: 4000, step: 100, value: 1500 },
+      { id: 'trail', label: 'Streaks', min: 0, max: 1, step: 0.05, value: 0.4, fmt: v => Math.round(v * 100) + '%' },
+    ],
+    init(api) { fill(api.p.count); },
+    update(dt, api) {
+      fill(api.p.count);
+      // ease toward the pointer: stars slide the other way, like steering
+      steer[0] += (aim[0] - steer[0]) * Math.min(1, dt * 2);
+      steer[1] += (aim[1] - steer[1]) * Math.min(1, dt * 2);
+      const v = api.p.speed * dt;
+      for (const s of stars) {
+        s.z -= v;
+        s.x -= steer[0] * v * 0.25;
+        s.y += steer[1] * v * 0.25;
+        if (s.z < ZMIN || Math.abs(s.x) > 9 || Math.abs(s.y) > 7) spawn(s, true);
+      }
+    },
+    draw(x, eye, api) {
+      const trail = api.p.trail * api.p.speed * 0.06;
+      x.lineCap = 'round';
+      for (const s of stars) {
+        const [sx, sy, k] = api.project(s.x, s.y, s.z, eye);
+        if (sx < -50 || sx > api.w + 50 || sy < -50 || sy > api.h + 50) continue;
+        const fade = Math.min(1, (ZMAX - s.z) / (ZMAX * 0.5));
+        const g = Math.round(255 * s.b * fade);
+        const r = Math.min(10, Math.max(0.7, 0.035 * k));
+        x.strokeStyle = x.fillStyle = `rgb(${g},${g},${g})`;
+        if (trail > 0.001) {
+          const [tx, ty] = api.project(s.x + steer[0] * trail * 0.25, s.y - steer[1] * trail * 0.25, s.z + trail, eye);
+          x.lineWidth = r * 2;
+          x.beginPath(); x.moveTo(tx, ty); x.lineTo(sx, sy); x.stroke();
+        } else {
+          x.beginPath(); x.arc(sx, sy, r, 0, 6.283); x.fill();
+        }
+      }
+    },
+  });
+}
+</script>
+</body>
+</html>

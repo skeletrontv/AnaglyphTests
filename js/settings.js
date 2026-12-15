@@ -11,11 +11,11 @@
   };
 
   const DEFAULTS = {
-    preset: 'red-cyan',
+    preset: 'red-blue',
     left: [255, 0, 0],      // colour shown to the LEFT eye's lens
-    right: [0, 255, 255],   // colour shown to the RIGHT eye's lens
-    leftGain: 1,            // 0..1, used to balance brightness between eyes
-    rightGain: 1,
+    right: [0, 0, 255],     // colour shown to the RIGHT eye's lens
+    leftGain: 0.37,         // 0..1, used to balance brightness between eyes
+    rightGain: 0.45,
     swap: false,            // true if the glasses are worn the other way round
     leakL: 0,               // 0..0.4: how much of the RIGHT image the left lens lets through
     leakR: 0,               // 0..0.4: how much of the LEFT image the right lens lets through

@@ -186,8 +186,8 @@ section canvas{display:block;width:100%;border-radius:8px;margin-top:10px;backgr
   for (const k of ['leakL', 'leakR']) $(k).addEventListener('input', e => { s[k] = e.target.value / 100; commit(); });
   $('swap').addEventListener('change', e => { s.swap = e.target.checked; commit(); });
   $('reset').addEventListener('click', () => {
-    const p = AS.PRESETS[s.preset] || AS.PRESETS['red-cyan'];
-    s = Object.assign({}, AS.DEFAULTS, { preset: s.preset in AS.PRESETS ? s.preset : 'red-cyan', left: p.left.slice(), right: p.right.slice() });
+    const p = AS.PRESETS[s.preset] || AS.PRESETS[AS.DEFAULTS.preset];
+    s = Object.assign({}, AS.DEFAULTS, { preset: s.preset in AS.PRESETS ? s.preset : AS.DEFAULTS.preset, left: p.left.slice(), right: p.right.slice() });
     commit();
   });
   function setBg(light) {
