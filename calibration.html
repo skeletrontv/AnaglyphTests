@@ -94,7 +94,7 @@ section canvas{display:block;width:100%;border-radius:8px;margin-top:10px;backgr
         <button type="button" id="bgDark" aria-pressed="true">Light on dark</button>
         <button type="button" id="bgLight" aria-pressed="false">Dark on light</button>
       </div>
-      <canvas id="c1" height="300"></canvas>
+      <canvas id="c1" data-h="300"></canvas>
     </section>
 
     <section>
@@ -104,7 +104,7 @@ section canvas{display:block;width:100%;border-radius:8px;margin-top:10px;backgr
         <li>Through the <b>right lens</b> only, the top row (left-eye colour) should be pure black.</li>
         <li>Still see a patch? Lower the channel that leaks. For red/cyan, a red lens often passes some <b>green</b>, so try cyan with less green (or switch to the Red / Blue preset). A cyan lens that passes red needs a darker or purer red.</li>
       </ol>
-      <canvas id="c2" height="230"></canvas>
+      <canvas id="c2" data-h="230"></canvas>
     </section>
 
     <section>
@@ -113,7 +113,7 @@ section canvas{display:block;width:100%;border-radius:8px;margin-top:10px;backgr
         <li>Look at the ramp with one eye, then the other, back and forth.</li>
         <li>If one eye's view looks brighter, lower that eye's slider under <b>Brightness balance</b> until both match. Red usually looks darker, so cyan or blue tends to come down.</li>
       </ol>
-      <canvas id="c3" height="160"></canvas>
+      <canvas id="c3" data-h="160"></canvas>
     </section>
 
     <section>
@@ -122,7 +122,7 @@ section canvas{display:block;width:100%;border-radius:8px;margin-top:10px;backgr
         <li>With both eyes open, <b>NEAR</b> should float in front of the screen and <b>FAR</b> should sit behind it. If it is the other way round, tick <b>Swap eyes</b>.</li>
         <li>The noise panel is a random-dot stereogram: after a few seconds a hidden shape should rise out of the noise. Seeing it means real stereo, not just colour.</li>
       </ol>
-      <canvas id="c4" height="320"></canvas>
+      <canvas id="c4" data-h="320"></canvas>
     </section>
   </main>
 </div>
@@ -199,11 +199,11 @@ section canvas{display:block;width:100%;border-radius:8px;margin-top:10px;backgr
 
   function anaglyph(canvas, drawEye) {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const w = canvas.clientWidth, h = +canvas.getAttribute('height');
+    // logical (CSS px) height lives in data-h; canvas.height is the backing-store size
+    const w = canvas.clientWidth, h = +canvas.dataset.h;
     canvas.style.height = h + 'px';
     const W = Math.round(w * dpr), H = Math.round(h * dpr);
-    if (canvas.width !== W) canvas.width = W;
-    canvas.height = H;
+    canvas.width = W; canvas.height = H;
     const col = AS.eyeColors(s);
     for (const [off, eye, c] of [[offL, 'L', col.L], [offR, 'R', col.R]]) {
       off.width = W; off.height = H;
@@ -331,8 +331,8 @@ section canvas{display:block;width:100%;border-radius:8px;margin-top:10px;backgr
     const cv = $('c4');
     const w = cv.clientWidth;
     const narrow = w < 620;
-    cv.setAttribute('height', narrow ? 600 : 320);
-    const h = +cv.getAttribute('height');
+    const h = narrow ? 600 : 320;
+    cv.dataset.h = h;
     // layout: depth tiles in box A, stereogram in box B (side by side, or stacked when narrow)
     const A = narrow ? { x: 0, y: 0, w, h: 260 } : { x: 0, y: 0, w: w * 0.5, h };
     const B = narrow ? { x: 0, y: 284, w, h: h - 284 } : { x: w * 0.5 + 24, y: 12, w: w * 0.5 - 24, h: h - 24 };
@@ -365,8 +365,12 @@ section canvas{display:block;width:100%;border-radius:8px;margin-top:10px;backgr
 
   syncUI();
   drawAll();
-  let rt;
-  const ro = new ResizeObserver(() => { clearTimeout(rt); rt = setTimeout(drawAll, 60); });
+  let rt, lastW = 0;
+  const ro = new ResizeObserver(entries => {
+    const w = Math.round(entries[0].contentRect.width);
+    if (w === lastW) return;
+    lastW = w; clearTimeout(rt); rt = setTimeout(drawAll, 60);
+  });
   ro.observe(document.querySelector('main'));
   if (document.fonts) document.fonts.ready.then(drawAll);
 }
