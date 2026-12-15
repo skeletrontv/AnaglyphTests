@@ -11,6 +11,7 @@ Red/cyan (or red/blue) 3D anaglyph experiments that run straight in the browser.
 - `tunnel.html` – WebGL ray-marched tunnel, rendered once per eye with off-axis stereo cameras
 - `starfield.html` – stars streaming toward you; pointer steers
 - `wireframes.html` – spinning wireframe shapes at several depths; drag to spin
+- `centerpiece.html` – one big shape mid-screen: self-solving puzzle cube (wire or solid), globe, geodesic sphere, tesseract, torus knot, double helix
 - `paint.html` – draw strokes that hang at different depths (scroll / `[` `]` to change depth)
 - `js/demo.js` + `css/demo.css` – scaffold for 2D demos: draw each eye in greyscale on a canvas, and a WebGL pass tints, balances and ghost-cancels them
 - `js/settings.js` – shared settings, saved in `localStorage` (`anaglyph.settings.v1`)

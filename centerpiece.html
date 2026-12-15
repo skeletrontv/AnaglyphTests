@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Centre stage</title>
+<meta name="claude:search" content="One large shape floats in the middle of the screen in red/blue 3D anaglyph: a puzzle cube that scrambles and solves itself (wireframe or solid), a globe grid, a geodesic sphere, a rotating 4D tesseract, a torus knot and a double helix. Drag to turn it; sliders set distance, size, tumble and move speed.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="css/demo.css">
+</head>
+<body>
+<canvas class="stage" id="stage"></canvas>
+
+<div class="ui" id="ui">
+  <h1>Centre stage</h1>
+  <p>One shape floats centre stage. Drag to turn it; N or the arrow keys switch shapes.</p>
+  <label for="shape" style="font-size:14px;color:#9a9a9a">Shape</label>
+  <select id="shape" style="width:100%;min-height:44px;font:16px Inter,system-ui,sans-serif;background:#151515;color:#ececec;border:1px solid #444;border-radius:8px;padding:0 10px"></select>
+  <div id="controls"></div>
+  <div class="row">
+    <button class="btn" id="pause" type="button">Pause</button>
+    <button class="btn" id="next" type="button">Next shape</button>
+    <button class="btn" id="fs" type="button">Full screen</button>
+    <button class="btn" id="hide" type="button">Hide panel</button>
+  </div>
+  <div class="row"><a class="btn" href="calibration.html">Calibrate</a><a class="btn" href="index.html">All demos</a></div>
+</div>
+<div class="hint">Drag to turn · N next shape · H panel · Space pause</div>
+<div class="err" id="err"><p>WebGL is not available in this browser, so this demo can't run.</p></div>
+
+<script src="js/settings.js"></script>
+<script src="js/demo.js"></script>
+<script>
+{
+  // ---------- small vector / matrix helpers ----------
+  const I3 = () => [1, 0, 0, 0, 1, 0, 0, 0, 1];
+  const mul = (a, b) => {               // 3x3 row-major
+    const o = new Array(9);
+    for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++)
+      o[r * 3 + c] = a[r * 3] * b[c] + a[r * 3 + 1] * b[3 + c] + a[r * 3 + 2] * b[6 + c];
+    return o;
+  };
+  const apply = (m, v) => [m[0] * v[0] + m[1] * v[1] + m[2] * v[2], m[3] * v[0] + m[4] * v[1] + m[5] * v[2], m[6] * v[0] + m[7] * v[1] + m[8] * v[2]];
+  function rotAxis(axis, a) {
+    const c = Math.cos(a), s = Math.sin(a);
+    if (axis === 0) return [1, 0, 0, 0, c, -s, 0, s, c];
+    if (axis === 1) return [c, 0, s, 0, 1, 0, -s, 0, c];
+    return [c, -s, 0, s, c, 0, 0, 0, 1];
+  }
+  const roundM = m => m.map(Math.round);
+
+  // ---------- puzzle cube ----------
+  const NORMALS = [[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]];
+  const SHADES = [1, 0.42, 0.85, 0.3, 0.68, 0.55];    // one grey per face colour
+  const cubies = [];
+  for (let x = -1; x <= 1; x++) for (let y = -1; y <= 1; y++) for (let z = -1; z <= 1; z++)
+    if (x || y || z) cubies.push({ home: [x, y, z], p: [x, y, z], R: I3() });
+
+  // a face quad around normal n at distance d, half size h, in local cubie space
+  function quad(n, d, h) {
+    const ax = n.findIndex(v => v !== 0), u = (ax + 1) % 3, w = (ax + 2) % 3;
+    const q = [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([a, b]) => {
+      const v = [0, 0, 0]; v[ax] = n[ax] * d; v[u] = a * h; v[w] = b * h; return v;
+    });
+    return n[ax] > 0 ? q : q.reverse();    // same winding seen from outside on every face
+  }
+  const BODY = NORMALS.map(n => quad(n, 0.47, 0.47));
+  const STICK = NORMALS.map(n => quad(n, 0.48, 0.38));
+
+  // moves: scramble with random turns, then play them back in reverse to solve
+  const cube = { move: null, queue: [], history: [], phase: 'scramble', rest: 0 };
+  function randomMove(prev) {
+    let m;
+    do { m = { axis: Math.floor(Math.random() * 3), layer: Math.floor(Math.random() * 3) - 1, dir: Math.random() < 0.5 ? 1 : -1 }; }
+    while (prev && prev.axis === m.axis && prev.layer === m.layer);
+    return m;
+  }
+  function nextMove() {
+    if (cube.phase === 'scramble') {
+      if (cube.history.length >= 18) { cube.phase = 'solve'; cube.rest = 0.8; return null; }
+      const m = randomMove(cube.history[cube.history.length - 1]);
+      cube.history.push(m);
+      return m;
+    }
+    const m = cube.history.pop();
+    if (!m) { cube.phase = 'scramble'; cube.rest = 1.5; return null; }
+    return { axis: m.axis, layer: m.layer, dir: -m.dir };
+  }
+  function finishMove(m) {
+    const rot = roundM(rotAxis(m.axis, m.dir * Math.PI / 2));
+    for (const c of cubies) if (c.p[m.axis] === m.layer) {
+      c.p = apply(rot, c.p).map(Math.round);
+      c.R = roundM(mul(rot, c.R));
+    }
+  }
+  function updateCube(dt, speed) {
+    if (cube.rest > 0) { cube.rest -= dt; return; }
+    if (!cube.move) { const m = nextMove(); if (!m) return; cube.move = Object.assign(m, { t: 0 }); }
+    cube.move.t += dt * speed;
+    if (cube.move.t >= 1) { finishMove(cube.move); cube.move = null; }
+  }
+  // world-space (pre-view) transform for one cubie point
+  function cubiePoint(c, v) {
+    let q = apply(c.R, v); q = [q[0] + c.p[0], q[1] + c.p[1], q[2] + c.p[2]];
+    const m = cube.move;
+    if (m && c.p[m.axis] === m.layer) {
+      const e = m.t < 0.5 ? 2 * m.t * m.t : 1 - 2 * (1 - m.t) * (1 - m.t);   // ease in-out
+      q = apply(rotAxis(m.axis, m.dir * e * Math.PI / 2), q);
+    }
+    return q;
+  }
+
+  // ---------- line shapes: arrays of segments [[x,y,z],[x,y,z]] in a ~unit sphere ----------
+  function globe() {
+    const segs = [], N = 72, pt = (la, lo) => [Math.cos(la) * Math.cos(lo), Math.sin(la), Math.cos(la) * Math.sin(lo)];
+    for (let la = -75; la <= 75; la += 15) for (let i = 0; i < N; i++) {
+      const a = la * Math.PI / 180;
+      segs.push([pt(a, i / N * 6.283), pt(a, (i + 1) / N * 6.283), la === 0 ? 1 : 0.8]);
+    }
+    for (let lo = 0; lo < 360; lo += 15) for (let i = 0; i < N / 2; i++) {
+      const b = lo * Math.PI / 180, a0 = -Math.PI / 2 + i / (N / 2) * Math.PI, a1 = -Math.PI / 2 + (i + 1) / (N / 2) * Math.PI;
+      segs.push([pt(a0, b), pt(a1, b), lo === 0 ? 1 : 0.8]);
+    }
+    return segs;
+  }
+  function geodesic(freq) {
+    const P = (1 + Math.sqrt(5)) / 2;
+    const V = [[-1,P,0],[1,P,0],[-1,-P,0],[1,-P,0],[0,-1,P],[0,1,P],[0,-1,-P],[0,1,-P],[P,0,-1],[P,0,1],[-P,0,-1],[-P,0,1]];
+    const F = [[0,11,5],[0,5,1],[0,1,7],[0,7,10],[0,10,11],[1,5,9],[5,11,4],[11,10,2],[10,7,6],[7,1,8],[3,9,4],[3,4,2],[3,2,6],[3,6,8],[3,8,9],[4,9,5],[2,4,11],[6,2,10],[8,6,7],[9,8,1]];
+    const norm = v => { const l = Math.hypot(...v); return v.map(c => c / l); };
+    const seen = new Set(), segs = [];
+    const key = v => v.map(c => c.toFixed(4)).join();
+    for (const [a, b, c] of F) {
+      const A = V[a], B = V[b], C = V[c];
+      const at = (i, j) => { const k = freq - i - j; return norm([0, 1, 2].map(d => (A[d] * k + B[d] * i + C[d] * j) / freq)); };
+      for (let i = 0; i < freq; i++) for (let j = 0; i + j < freq; j++) {
+        const tri = [[at(i, j), at(i + 1, j)], [at(i + 1, j), at(i, j + 1)], [at(i, j + 1), at(i, j)]];
+        for (const [p, q] of tri) {
+          const k1 = key(p) + '|' + key(q), k2 = key(q) + '|' + key(p);
+          if (!seen.has(k1) && !seen.has(k2)) { seen.add(k1); segs.push([p, q, 1]); }
+        }
+      }
+    }
+    return segs;
+  }
+  function knot(p, q, n) {
+    const segs = [];
+    const at = t => { const r = 0.62 + 0.3 * Math.cos(q * t); return [r * Math.cos(p * t), 0.3 * Math.sin(q * t) * 1.2, r * Math.sin(p * t)]; };
+    for (let i = 0; i < n; i++) segs.push([at(i / n * 6.283), at((i + 1) / n * 6.283), 1]);
+    return segs;
+  }
+  function helix() {
+    const segs = [], n = 160, turns = 2.5, H = 1.5;
+    const at = (t, ph) => { const a = t * turns * 6.283 + ph; return [0.55 * Math.cos(a), -H + 2 * H * t, 0.55 * Math.sin(a)]; };
+    for (let i = 0; i < n; i++) {
+      const t0 = i / n, t1 = (i + 1) / n;
+      segs.push([at(t0, 0), at(t1, 0), 1], [at(t0, Math.PI), at(t1, Math.PI), 1]);
+      if (i % 6 === 0) segs.push([at(t0, 0), at(t0, Math.PI), 0.6]);
+    }
+    return segs;
+  }
+  // tesseract: rebuilt every frame from a 4D rotation
+  const T4 = [];
+  for (let i = 0; i < 16; i++) T4.push([i & 1 ? 1 : -1, i & 2 ? 1 : -1, i & 4 ? 1 : -1, i & 8 ? 1 : -1]);
+  const T4E = [];
+  for (let i = 0; i < 16; i++) for (let b = 0; b < 4; b++) { const j = i ^ (1 << b); if (j > i) T4E.push([i, j]); }
+  function tesseract(t) {
+    const a = t * 0.7, b = t * 0.45, ca = Math.cos(a), sa = Math.sin(a), cb = Math.cos(b), sb = Math.sin(b);
+    const P = T4.map(([x, y, z, w]) => {
+      [x, w] = [x * ca - w * sa, x * sa + w * ca];       // XW plane
+      [z, w] = [z * cb - w * sb, z * sb + w * cb];       // ZW plane
+      const k = 1.5 / (3 - w);                          // 4D -> 3D perspective
+      return [x * k * 0.8, y * k * 0.8, z * k * 0.8, w];
+    });
+    return T4E.map(([i, j]) => [P[i], P[j], 0.55 + 0.45 * ((P[i][3] + P[j][3]) / 4 + 0.5)]);
+  }
+
+  const SHAPES = [
+    { id: 'cube-wire', name: 'Puzzle cube (wire)' },
+    { id: 'cube-solid', name: 'Puzzle cube (solid)' },
+    { id: 'globe', name: 'Globe', segs: globe() },
+    { id: 'geo', name: 'Geodesic sphere', segs: geodesic(3) },
+    { id: 'tess', name: 'Tesseract (4D cube)', dyn: tesseract },
+    { id: 'knot', name: 'Torus knot', segs: knot(3, 7, 420) },
+    { id: 'helix', name: 'Double helix', segs: helix() },
+  ];
+
+  // ---------- UI: shape picker ----------
+  const SKEY = 'anaglyph.center.shape';
+  const sel = document.getElementById('shape');
+  sel.innerHTML = SHAPES.map((s, i) => `<option value="${i}">${s.name}</option>`).join('');
+  let shapeIx = 0;
+  try { shapeIx = Math.max(0, Math.min(SHAPES.length - 1, +localStorage.getItem(SKEY) || 0)); } catch (e) {}
+  sel.value = shapeIx;
+  function setShape(i) {
+    shapeIx = (i + SHAPES.length) % SHAPES.length; sel.value = shapeIx;
+    try { localStorage.setItem(SKEY, shapeIx); } catch (e) {}
+  }
+  sel.addEventListener('change', () => setShape(+sel.value));
+  document.getElementById('next').addEventListener('click', () => setShape(shapeIx + 1));
+
+  // drag to turn; the object keeps tumbling slowly on its own
+  let drag = null, rx = -0.45, ry = 0.6, vx = 0, vy = 0;
+  const stage = document.getElementById('stage');
+  stage.addEventListener('pointerdown', e => { drag = [e.clientX, e.clientY]; stage.setPointerCapture(e.pointerId); });
+  stage.addEventListener('pointermove', e => {
+    if (!drag) return;
+    vy = (e.clientX - drag[0]) * 0.01; vx = (e.clientY - drag[1]) * 0.01;
+    ry += vy; rx += vx; drag = [e.clientX, e.clientY];
+  });
+  addEventListener('pointerup', () => { drag = null; });
+
+  // view: tumble + drag, then place at distance
+  function viewMatrix(api) {
+    const t = api.t * api.p.spin;
+    return mul(rotAxis(0, rx + Math.sin(t * 0.37) * 0.25), rotAxis(1, ry + t * 0.5));
+  }
+  const toView = (V, api, v, scale) => { const q = apply(V, v); return [q[0] * scale, q[1] * scale, q[2] * scale + api.p.dist]; };
+  const grey = g => { const n = Math.round(255 * Math.max(0, Math.min(1, g))); return `rgb(${n},${n},${n})`; };
+  // brightness by depth: front of the object bright, back dimmer
+  const depthShade = (z, api, size) => 1 - 0.6 * Math.max(0, Math.min(1, (z - (api.p.dist - size)) / (2 * size)));
+
+  function drawSegments(x, eye, api, segs, V, scale, width) {
+    x.lineCap = 'round';
+    const pts = segs.map(([a, b, k]) => {
+      const A = toView(V, api, a, scale), B = toView(V, api, b, scale);
+      return [A, B, k, (A[2] + B[2]) / 2];
+    }).sort((p, q) => q[3] - p[3]);
+    for (const [A, B, k, z] of pts) {
+      const pa = api.project(A[0], A[1], A[2], eye), pb = api.project(B[0], B[1], B[2], eye);
+      x.strokeStyle = grey(k * depthShade(z, api, scale));
+      x.lineWidth = Math.max(1, width * (pa[2] + pb[2]) / 2);
+      x.beginPath(); x.moveTo(pa[0], pa[1]); x.lineTo(pb[0], pb[1]); x.stroke();
+    }
+  }
+
+  function drawCube(x, eye, api, V, solid) {
+    const scale = api.p.size / 2.1;                 // cube spans +-1.47 cubie units; keep corners inside the sphere size
+    const width = 0.012 * api.p.thick * 1.6 / 1.2 * scale;
+    if (!solid) {
+      const segs = [];
+      for (const c of cubies) {
+        for (const q of BODY) for (let i = 0; i < 4; i++) segs.push([cubiePoint(c, q[i]), cubiePoint(c, q[(i + 1) % 4]), 0.55]);
+        NORMALS.forEach((n, f) => {
+          if (c.home[n.findIndex(v => v)] !== n[n.findIndex(v => v)]) return;    // only faces that carry a sticker
+          const q = STICK[f];
+          for (let i = 0; i < 4; i++) segs.push([cubiePoint(c, q[i]), cubiePoint(c, q[(i + 1) % 4]), SHADES[f]]);
+        });
+      }
+      drawSegments(x, eye, api, segs, V, scale, width * 1.2);
+      return;
+    }
+    // solid: painter's algorithm over every face quad, back faces culled
+    const faces = [];
+    for (const c of cubies) NORMALS.forEach((n, f) => {
+      const body = BODY[f].map(v => toView(V, api, cubiePoint(c, v), scale));
+      const cen = body.reduce((s, v) => [s[0] + v[0] / 4, s[1] + v[1] / 4, s[2] + v[2] / 4], [0, 0, 0]);
+      const ax = n.findIndex(v => v);
+      const sticker = c.home[ax] === n[ax] ? STICK[f].map(v => toView(V, api, cubiePoint(c, v), scale)) : null;
+      faces.push({ body, sticker, shade: SHADES[f], d: Math.hypot(...cen) });
+    });
+    faces.sort((a, b) => b.d - a.d);
+    x.lineJoin = 'round';
+    const poly = pts => { x.beginPath(); pts.forEach((p, i) => i ? x.lineTo(p[0], p[1]) : x.moveTo(p[0], p[1])); x.closePath(); };
+    for (const f of faces) {
+      const P = f.body.map(v => api.project(v[0], v[1], v[2], eye));
+      // 2D winding tells us if the face points at this eye
+      const cross = (P[1][0] - P[0][0]) * (P[2][1] - P[0][1]) - (P[1][1] - P[0][1]) * (P[2][0] - P[0][0]);
+      if (cross <= 0) continue;
+      poly(P); x.fillStyle = grey(0.04); x.fill();
+      x.strokeStyle = grey(0.3); x.lineWidth = Math.max(1, width * P[0][2] * 0.6); x.stroke();
+      if (f.sticker) {
+        const S = f.sticker.map(v => api.project(v[0], v[1], v[2], eye));
+        poly(S); x.fillStyle = grey(f.shade * 0.85); x.fill();
+      }
+    }
+  }
+
+  const api = Demo.run({
+    key: 'center',
+    controls: [
+      { id: 'dist', label: 'Object distance', min: 2, max: 10, step: 0.1, value: 4, fmt: v => v.toFixed(1) },
+      { id: 'size', label: 'Size', min: 0.4, max: 2.5, step: 0.05, value: 1.3, fmt: v => v.toFixed(2) },
+      { id: 'spin', label: 'Tumble speed', min: 0, max: 2, step: 0.05, value: 0.5, fmt: v => v.toFixed(2) },
+      { id: 'moves', label: 'Cube move speed', min: 0.3, max: 6, step: 0.1, value: 1.8, fmt: v => v.toFixed(1) },
+      { id: 'thick', label: 'Line thickness', min: 0.3, max: 3, step: 0.05, value: 1, fmt: v => v.toFixed(2) },
+    ],
+    update(dt, a) {
+      if (!drag) { rx += vx; ry += vy; vx *= 0.95; vy *= 0.95; }
+      updateCube(dt, a.p.moves);
+    },
+    onKey(e) {
+      if (e.key === 'n' || e.key === 'N' || e.key === 'ArrowRight') setShape(shapeIx + 1);
+      else if (e.key === 'ArrowLeft') setShape(shapeIx - 1);
+    },
+    draw(x, eye, a) {
+      const s = SHAPES[shapeIx], V = viewMatrix(a);
+      if (s.id === 'cube-wire' || s.id === 'cube-solid') return drawCube(x, eye, a, V, s.id === 'cube-solid');
+      const segs = s.dyn ? s.dyn(a.t) : s.segs;
+      drawSegments(x, eye, a, segs, V, a.p.size, 0.02 * a.p.thick);
+    },
+  });
+}
+</script>
+</body>
+</html>
