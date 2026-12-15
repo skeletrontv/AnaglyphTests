@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Anaglyph tests</title>
+<meta name="claude:search" content="A small hub of red/cyan 3D anaglyph experiments for viewing with coloured 3D glasses: a calibration screen to match the on-screen colours to your lenses, and a WebGL tunnel fly-through. Black page with two large links.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@700&family=Inter:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0;background:#000;color:#ececec}
+body{font:16px/1.55 Inter,system-ui,sans-serif;padding:clamp(28px,6vw,72px) max(5vw,16px)}
+h1{font:700 clamp(40px,7vw,84px)/1.0 "Inter Tight",Inter,system-ui,sans-serif;margin:0 0 12px;text-shadow:-4px 0 0 #ff0000,4px 0 0 #00ffff;color:#fff}
+p{max-width:62ch;color:#a0a0a0;margin:0 0 32px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:16px;max-width:1100px}
+a.card{display:block;padding:24px;border:1px solid #2a2a2a;border-radius:14px;background:#0d0d0d;color:#ececec;text-decoration:none}
+a.card:hover{background:#151515;border-color:#444}
+a.card:focus-visible{outline:2px solid #fff;outline-offset:2px}
+a.card h2{font:700 26px/1.1 "Inter Tight",Inter,system-ui,sans-serif;margin:0 0 8px}
+a.card span{color:#a0a0a0}
+</style>
+</head>
+<body>
+<h1>Anaglyph tests</h1>
+<p>Red/cyan 3D experiments. Start with calibration so the colours on this screen match your glasses; the demos then use the same colours.</p>
+<div class="grid">
+  <a class="card" href="calibration.html"><h2>Calibration</h2><span>Tune the left and right colours to your lenses, kill ghosting, balance brightness and check depth.</span></a>
+  <a class="card" href="tunnel.html"><h2>Tunnel</h2><span>Fly through a twisting WebGL tunnel with rings and crystals that float out of the screen.</span></a>
+</div>
+</body>
+</html>

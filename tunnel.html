@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Anaglyph tunnel</title>
+<meta name="claude:search" content="A full-screen red/cyan 3D anaglyph tunnel you fly through, rendered in WebGL with a separate camera for each eye. Floating rings and crystals pop out of the screen when viewed with 3D glasses. Sliders set eye separation, the screen-depth plane, speed and quality, using the lens colours from the calibration page.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%;margin:0;background:#000;color:#ececec;overflow:hidden}
+body{font:15px/1.5 Inter,system-ui,sans-serif}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
+.ui{position:fixed;top:12px;left:12px;width:min(300px,calc(100% - 24px));max-height:calc(100% - 24px);overflow:auto;background:rgba(10,10,10,.82);border:1px solid #2a2a2a;border-radius:12px;padding:14px}
+.ui.hidden{display:none}
+.ui h1{font-size:18px;margin:0 0 4px}
+.ui p{margin:0 0 10px;color:#9a9a9a;font-size:14px}
+.f{display:grid;grid-template-columns:minmax(0,1fr) 3.6em;gap:2px 8px;align-items:center;margin:6px 0}
+.f label{grid-column:1/-1;font-size:14px;color:#9a9a9a}
+.f output{text-align:right;font-variant-numeric:tabular-nums;font-size:14px}
+input[type=range]{width:100%;height:28px;accent-color:#ddd}
+select{width:100%;min-height:44px;font:16px Inter,system-ui,sans-serif;background:#151515;color:#ececec;border:1px solid #444;border-radius:8px;padding:0 10px}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+.btn{display:inline-flex;align-items:center;min-height:44px;padding:0 14px;border:1px solid #444;border-radius:8px;background:#151515;color:#ececec;font:600 14px Inter,system-ui,sans-serif;text-decoration:none;cursor:pointer}
+.btn:hover{background:#1f1f1f}
+:focus-visible{outline:2px solid #fff;outline-offset:2px}
+.hint{position:fixed;right:12px;bottom:12px;color:#777;font-size:13px}
+.err{position:fixed;inset:0;display:none;place-items:center;padding:24px;text-align:center}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+
+<div class="ui" id="ui">
+  <h1>Anaglyph tunnel</h1>
+  <p>Lens colours come from the <a href="calibration.html" style="color:#ececec">calibration page</a>.</p>
+
+  <label for="view" style="font-size:14px;color:#9a9a9a">View</label>
+  <select id="view">
+    <option value="0">Anaglyph</option>
+    <option value="1">Left eye only</option>
+    <option value="2">Right eye only</option>
+    <option value="3">Plain (no 3D)</option>
+  </select>
+
+  <div class="f"><label for="sep">Eye separation</label><input type="range" id="sep" min="0" max="0.4" step="0.005"><output id="sepo"></output></div>
+  <div class="f"><label for="conv">Screen depth (things nearer than this pop out)</label><input type="range" id="conv" min="1" max="12" step="0.1"><output id="convo"></output></div>
+  <div class="f"><label for="speed">Speed</label><input type="range" id="speed" min="0" max="12" step="0.1"><output id="speedo"></output></div>
+  <div class="f"><label for="twist">Twist</label><input type="range" id="twist" min="0" max="1" step="0.01"><output id="twisto"></output></div>
+  <div class="f"><label for="quality">Resolution</label><input type="range" id="quality" min="0.3" max="1" step="0.05"><output id="qualityo"></output></div>
+
+  <div class="row">
+    <button class="btn" id="pause" type="button">Pause</button>
+    <button class="btn" id="fs" type="button">Full screen</button>
+    <button class="btn" id="hide" type="button">Hide panel</button>
+  </div>
+  <div class="row"><a class="btn" href="calibration.html">Calibrate</a><a class="btn" href="index.html">All demos</a></div>
+</div>
+<div class="hint" id="hint">H panel · Space pause · F full screen</div>
+<div class="err" id="err"><p>WebGL is not available in this browser, so the tunnel can't run.</p></div>
+
+<script id="fs-src" type="x-shader/x-fragment">
+precision highp float;
+uniform vec2  uRes;
+uniform float uZ;        // camera position along the tunnel
+uniform float uTime;
+uniform float uSep;      // eye separation (world units)
+uniform float uConv;     // distance of the zero-parallax plane
+uniform float uTwist;
+uniform vec3  uColL;     // left-eye lens colour (0..1, gain applied)
+uniform vec3  uColR;
+uniform int   uView;     // 0 anaglyph, 1 left, 2 right, 3 mono
+
+const float RAD = 2.4;   // tunnel radius
+
+vec2 path(float z) {
+  return vec2(sin(z * 0.11) * 2.6 + sin(z * 0.043) * 2.0,
+              cos(z * 0.083) * 1.8 + sin(z * 0.031) * 1.2);
+}
+
+mat2 rot(float a) { float c = cos(a), s = sin(a); return mat2(c, -s, s, c); }
+
+float sdOcta(vec3 p, float s) { p = abs(p); return (p.x + p.y + p.z - s) * 0.57735; }
+
+// returns distance, writes material id: 1 wall, 2 ring, 3 crystal
+float map(vec3 p, out float mat) {
+  vec2 c = p.xy - path(p.z);
+  float wall = RAD - length(c);
+  mat = 1.0;
+  float d = wall;
+
+  // rings every 6 units, facing down the tunnel
+  float cell = 6.0;
+  float zc = (floor(p.z / cell) + 0.5) * cell;
+  vec3 q = vec3(p.xy - path(zc), p.z - zc);
+  float ring = length(vec2(length(q.xy) - RAD * 0.62, q.z)) - 0.07;
+  if (ring < d) { d = ring; mat = 2.0; }
+
+  // crystals floating off-centre, offset half a cell from the rings
+  float zc2 = (floor((p.z - cell * 0.5) / cell) + 0.5) * cell + cell * 0.5;
+  float h = fract(sin(zc2 * 12.9898) * 43758.5453);
+  vec2 off = vec2(cos(h * 6.283), sin(h * 6.283)) * RAD * 0.42;
+  vec3 r = vec3(p.xy - path(zc2) - off, p.z - zc2);
+  r.xz = rot(uTime * 0.9 + h * 6.0) * r.xz;
+  r.xy = rot(uTime * 0.6) * r.xy;
+  float oct = sdOcta(r, 0.32);
+  if (oct < d) { d = oct; mat = 3.0; }
+  return d;
+}
+
+vec3 normal(vec3 p) {
+  float m; vec2 e = vec2(0.002, 0.0);
+  return normalize(vec3(map(p + e.xyy, m) - map(p - e.xyy, m),
+                        map(p + e.yxy, m) - map(p - e.yxy, m),
+                        map(p + e.yyx, m) - map(p - e.yyx, m)));
+}
+
+// greyscale brightness seen along one ray
+float shade(vec3 ro, vec3 rd) {
+  float t = 0.0, mat = 0.0;
+  for (int i = 0; i < 110; i++) {
+    vec3 p = ro + rd * t;
+    float d = map(p, mat);
+    if (d < 0.0015 * t + 0.0005) break;
+    t += d * 0.75;
+    if (t > 60.0) return 0.0;
+  }
+  vec3 p = ro + rd * t;
+  vec3 n = normal(p);
+  float diff = clamp(dot(n, -rd), 0.0, 1.0);
+  float fog = exp(-t * 0.075);
+  float v;
+  if (mat < 1.5) {
+    vec2 c = p.xy - path(p.z);
+    float a = atan(c.y, c.x) / 6.28318 + p.z * 0.02 * uTwist;
+    float u = fract(a * 16.0), w = fract(p.z * 0.5);
+    float lines = max(smoothstep(0.92, 0.98, max(u, 1.0 - u) * 1.0),
+                      smoothstep(0.90, 0.97, max(w, 1.0 - w)));
+    float checker = mod(floor(a * 16.0) + floor(p.z * 0.5), 2.0);
+    v = 0.12 + 0.10 * checker + 0.85 * lines;
+    v *= 0.35 + 0.65 * diff;
+  } else if (mat < 2.5) {
+    v = 0.55 + 0.45 * diff;
+  } else {
+    v = 0.25 + 0.75 * pow(diff, 2.0) + 0.2;
+  }
+  return clamp(v * fog, 0.0, 1.0);
+}
+
+void main() {
+  vec2 uv = (gl_FragCoord.xy - 0.5 * uRes) / uRes.y;
+
+  vec3 pos = vec3(path(uZ), uZ);
+  vec3 ahead = vec3(path(uZ + 2.0), uZ + 2.0);
+  vec3 fwd = normalize(ahead - pos);
+  vec3 right = normalize(cross(vec3(0.0, 1.0, 0.0), fwd));
+  vec3 up = cross(fwd, right);
+  // roll into the turns a little
+  float roll = (path(uZ + 4.0).x - path(uZ).x) * 0.12 + sin(uTime * 0.2) * 0.25 * uTwist;
+  vec2 ru = rot(roll) * vec2(1.0, 0.0);
+  vec3 r2 = right * ru.x + up * ru.y;
+  vec3 u2 = cross(fwd, r2);
+
+  // off-axis stereo: both eyes aim at the same point on the zero-parallax plane
+  float fl = 1.1;
+  vec3 dc = normalize(fwd * fl + uv.x * r2 + uv.y * u2);
+  vec3 target = pos + dc * (uConv / dot(dc, fwd));
+
+  if (uView == 3) {
+    float m = shade(pos, dc);
+    gl_FragColor = vec4(vec3(m), 1.0);
+    return;
+  }
+  vec3 eL = pos - r2 * uSep * 0.5;
+  vec3 eR = pos + r2 * uSep * 0.5;
+  float l = (uView == 2) ? 0.0 : shade(eL, normalize(target - eL));
+  float r = (uView == 1) ? 0.0 : shade(eR, normalize(target - eR));
+  gl_FragColor = vec4(clamp(l * uColL + r * uColR, 0.0, 1.0), 1.0);
+}
+</script>
+
+<script src="js/settings.js"></script>
+<script>
+{
+  const AS = window.AnaglyphSettings;
+  const $ = id => document.getElementById(id);
+  const canvas = $('gl');
+  const gl = canvas.getContext('webgl', { antialias: false, preserveDrawingBuffer: true });
+  if (!gl) { $('err').style.display = 'grid'; $('ui').style.display = 'none'; throw new Error('no webgl'); }
+
+  // ----- tunnel settings (separate from lens calibration) -----
+  const TKEY = 'anaglyph.tunnel.v1';
+  const TDEF = { view: 0, sep: 0.12, conv: 3.5, speed: 4, twist: 0.4, quality: 0.75 };
+  let t = Object.assign({}, TDEF);
+  try { Object.assign(t, JSON.parse(localStorage.getItem(TKEY)) || {}); } catch (e) {}
+  const saveT = () => { try { localStorage.setItem(TKEY, JSON.stringify(t)); } catch (e) {} };
+  let lens = AS.load();
+
+  const fmt = { sep: v => v.toFixed(3), conv: v => v.toFixed(1), speed: v => v.toFixed(1), twist: v => v.toFixed(2), quality: v => Math.round(v * 100) + '%' };
+  for (const k of Object.keys(fmt)) {
+    $(k).value = t[k]; $(k + 'o').textContent = fmt[k](+t[k]);
+    $(k).addEventListener('input', e => { t[k] = +e.target.value; $(k + 'o').textContent = fmt[k](t[k]); saveT(); if (k === 'quality') resize(); });
+  }
+  $('view').value = t.view;
+  $('view').addEventListener('change', e => { t.view = +e.target.value; saveT(); });
+  // pick up calibration changes made in another tab
+  window.addEventListener('storage', e => { if (e.key === AS.KEY) lens = AS.load(); });
+
+  // ----- GL setup -----
+  function compile(type, src) {
+    const sh = gl.createShader(type); gl.shaderSource(sh, src); gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh));
+    return sh;
+  }
+  const prog = gl.createProgram();
+  gl.attachShader(prog, compile(gl.VERTEX_SHADER, 'attribute vec2 p;void main(){gl_Position=vec4(p,0.,1.);}'));
+  gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, $('fs-src').textContent));
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+  gl.useProgram(prog);
+  const buf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  const loc = gl.getAttribLocation(prog, 'p');
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+  const U = {};
+  for (const n of ['uRes', 'uZ', 'uTime', 'uSep', 'uConv', 'uTwist', 'uColL', 'uColR', 'uView']) U[n] = gl.getUniformLocation(prog, n);
+
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.max(1, Math.round(canvas.clientWidth * dpr * t.quality));
+    const h = Math.max(1, Math.round(canvas.clientHeight * dpr * t.quality));
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    gl.viewport(0, 0, w, h);
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // ----- animation -----
+  const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  let paused = reduced, z = 0, time = 0, last = performance.now();
+  $('pause').textContent = paused ? 'Play' : 'Pause';
+
+  function render() {
+    const c = AS.eyeColors(lens);
+    gl.uniform2f(U.uRes, canvas.width, canvas.height);
+    gl.uniform1f(U.uZ, z);
+    gl.uniform1f(U.uTime, time);
+    gl.uniform1f(U.uSep, t.sep);
+    gl.uniform1f(U.uConv, t.conv);
+    gl.uniform1f(U.uTwist, t.twist);
+    gl.uniform3fv(U.uColL, c.L);
+    gl.uniform3fv(U.uColR, c.R);
+    gl.uniform1i(U.uView, t.view);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  function frame(now) {
+    const dt = Math.min(0.1, (now - last) / 1000); last = now;
+    if (!paused) { z += dt * t.speed; time += dt; }
+    render();
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+
+  // exposed for screenshots / tests: step the clock without the rAF loop
+  window.tunnel = { step(sec) { z += sec * t.speed; time += sec; render(); }, set(o) { Object.assign(t, o); resize(); render(); } };
+
+  function togglePause() { paused = !paused; $('pause').textContent = paused ? 'Play' : 'Pause'; }
+  function toggleUI() { $('ui').classList.toggle('hidden'); }
+  function fullscreen() {
+    try {
+      if (document.fullscreenElement) document.exitFullscreen();
+      else document.documentElement.requestFullscreen().catch(() => {});
+    } catch (e) {}
+  }
+  $('pause').addEventListener('click', togglePause);
+  $('hide').addEventListener('click', toggleUI);
+  $('fs').addEventListener('click', fullscreen);
+  window.addEventListener('keydown', e => {
+    if (e.target.tagName === 'SELECT' || e.target.tagName === 'INPUT') return;
+    if (e.key === 'h' || e.key === 'H') toggleUI();
+    else if (e.key === ' ') { e.preventDefault(); togglePause(); }
+    else if (e.key === 'f' || e.key === 'F') fullscreen();
+  });
+}
+</script>
+</body>
+</html>
