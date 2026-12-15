@@ -72,6 +72,7 @@ uniform float uTwist;
 uniform vec3  uColL;     // left-eye lens colour (0..1, gain applied)
 uniform vec3  uColR;
 uniform int   uView;     // 0 anaglyph, 1 left, 2 right, 3 mono
+uniform vec2  uLeak;     // ghost cancel: x = left lens leak, y = right lens leak
 
 const float RAD = 2.4;   // tunnel radius
 
@@ -177,6 +178,18 @@ void main() {
   vec3 eR = pos + r2 * uSep * 0.5;
   float l = (uView == 2) ? 0.0 : shade(eL, normalize(target - eL));
   float r = (uView == 1) ? 0.0 : shade(eR, normalize(target - eR));
+  // ghost cancellation in linear light (see ghostCancel in js/settings.js)
+  if (uLeak.x + uLeak.y > 0.0) {
+    float b = max(uLeak.x, uLeak.y), k = 1.0 - b;
+    float lt = b + k * pow(l, 2.2), rt = b + k * pow(r, 2.2);
+    float den = 1.0 - uLeak.x * uLeak.y;
+    if (uView == 2) lt = 0.0;
+    if (uView == 1) rt = 0.0;
+    l = pow(clamp((lt - uLeak.x * rt) / den, 0.0, 1.0), 1.0 / 2.2);
+    r = pow(clamp((rt - uLeak.y * lt) / den, 0.0, 1.0), 1.0 / 2.2);
+    if (uView == 2) l = 0.0;
+    if (uView == 1) r = 0.0;
+  }
   gl_FragColor = vec4(clamp(l * uColL + r * uColR, 0.0, 1.0), 1.0);
 }
 </script>
@@ -229,7 +242,7 @@ void main() {
   gl.enableVertexAttribArray(loc);
   gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
   const U = {};
-  for (const n of ['uRes', 'uZ', 'uTime', 'uSep', 'uConv', 'uTwist', 'uColL', 'uColR', 'uView']) U[n] = gl.getUniformLocation(prog, n);
+  for (const n of ['uRes', 'uZ', 'uTime', 'uSep', 'uConv', 'uTwist', 'uColL', 'uColR', 'uView', 'uLeak']) U[n] = gl.getUniformLocation(prog, n);
 
   function resize() {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -262,6 +275,7 @@ void main() {
     gl.uniform3fv(U.uColL, c.L);
     gl.uniform3fv(U.uColR, c.R);
     gl.uniform1i(U.uView, t.view);
+    gl.uniform2f(U.uLeak, lens.leakL, lens.leakR);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 

@@ -17,6 +17,8 @@
     leftGain: 1,            // 0..1, used to balance brightness between eyes
     rightGain: 1,
     swap: false,            // true if the glasses are worn the other way round
+    leakL: 0,               // 0..0.4: how much of the RIGHT image the left lens lets through
+    leakR: 0,               // 0..0.4: how much of the LEFT image the right lens lets through
   };
 
   function clampByte(v) { return Math.max(0, Math.min(255, Math.round(+v || 0))); }
@@ -30,6 +32,10 @@
     if (!isFinite(out.leftGain)) out.leftGain = 1;
     if (!isFinite(out.rightGain)) out.rightGain = 1;
     out.swap = !!out.swap;
+    for (const k of ['leakL', 'leakR']) {
+      out[k] = Math.max(0, Math.min(0.4, +out[k]));
+      if (!isFinite(out[k])) out[k] = 0;
+    }
     return out;
   }
 
@@ -57,5 +63,18 @@
     return 'rgb(' + rgb.map(v => Math.round(v * g)).join(',') + ')';
   }
 
-  window.AnaglyphSettings = { KEY, PRESETS, DEFAULTS, load, save, sanitize, eyeColors, css };
+  // Ghost cancellation, in linear light. Each eye perceives its own image plus a
+  // fraction of the other one:  seenL = L' + leakL * R',  seenR = R' + leakR * L'.
+  // Solving for L', R' removes the ghost. The black level is lifted to
+  // b = max(leak) first so the result never needs negative light.
+  // l, r: linear 0..1 brightness for each eye. Returns [l', r'].
+  function ghostCancel(l, r, leakL, leakR) {
+    if (!leakL && !leakR) return [l, r];
+    const b = Math.max(leakL, leakR), k = 1 - b;
+    const lt = b + k * l, rt = b + k * r, den = 1 - leakL * leakR;
+    return [Math.min(1, Math.max(0, (lt - leakL * rt) / den)),
+            Math.min(1, Math.max(0, (rt - leakR * lt) / den))];
+  }
+
+  window.AnaglyphSettings = { KEY, PRESETS, DEFAULTS, load, save, sanitize, eyeColors, css, ghostCancel };
 })();

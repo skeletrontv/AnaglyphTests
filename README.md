@@ -20,3 +20,7 @@ Each eye gets its own greyscale image. The left image is multiplied by the left 
 Open `index.html`, or serve the folder (`python3 -m http.server`) so `localStorage` is shared between pages on every browser.
 
 Tunnel keys: `H` hide panel, `Space` pause, `F` full screen.
+
+## Ghost cancellation
+
+Cheap glasses let a little of the other eye's colour through. Dimming the colours doesn't fix that, because the ghost dims by the same amount. The **Ghost cancel** sliders on the calibration page set how much each lens leaks; the pages then subtract that leak in linear light (`ghostCancel` in `js/settings.js`, mirrored in the tunnel shader). The black level is lifted by the leak amount so there is always light to subtract from.
