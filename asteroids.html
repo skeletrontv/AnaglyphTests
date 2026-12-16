@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Asteroid tunnel</title>
-<meta name="claude:search" content="A red/blue 3D anaglyph arcade game: fly a ship down a spiralling tunnel, steering up, down, left and right while asteroids come at you out of the dark. Shoot them apart or dodge them. Big rocks split into smaller ones. Plays with a USB NES-style gamepad (D-pad moves, A fires, Start pauses) or the keyboard. Score, lives and levels that speed up.">
+<meta name="claude:search" content="A red/blue 3D anaglyph arcade game: fly a ship down a twisting, undulating tunnel, steering up, down, left and right while asteroids come at you out of the dark. Shoot them apart or dodge them. Big rocks split into smaller ones. Plays with a USB NES-style gamepad (D-pad moves, A fires, Start pauses) or the keyboard. Score, lives and levels that speed up.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&family=Inter+Tight:wght@700&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="css/demo.css">
@@ -39,6 +39,13 @@
   const RING_GAP = 3, RING_N = 20, RINGS = Math.ceil(ZFAR / RING_GAP) + 1;
   const BULLET_SPEED = 60, FIRE_GAP = 0.13, LIVES = 3;
   const BEST_KEY = 'anaglyph.asteroids.best';
+
+  // The tunnel's centre line wanders like the one in tunnel.html. The game itself runs in
+  // tunnel space (x, y measured from the centre line, z ahead of the camera), so steering and
+  // collisions stay simple; only drawing bends everything along the curve.
+  let bend = 1;
+  const path = z => [(Math.sin(z * 0.11) * 2.6 + Math.sin(z * 0.043) * 2.0) * bend,
+                     (Math.cos(z * 0.083) * 1.8 + Math.sin(z * 0.031) * 1.2) * bend];
 
   // ---- little vector helpers ----
   const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
@@ -134,6 +141,7 @@
 
   function update(dt, api) {
     time += dt;
+    bend = api.p.bend;
     input = G.read();
     const p = input.pressed;
     if (p.select) toggleUI();
@@ -253,7 +261,7 @@
       for (let i = 0; i < RINGS - 1; i++) {
         const a = pts[i], b = pts[i + 1];
         const g = Math.round(150 * tb * fogOf(b.z));
-        if (g < 2) continue;
+        if (g < 2 || a.ring[j][2] < 0 || b.ring[j][2] < 0) continue;
         x.strokeStyle = `rgb(${g},${g},${g})`; x.lineWidth = Math.max(0.6, a.ring[j][2] * 0.012);
         x.beginPath(); x.moveTo(a.ring[j][0], a.ring[j][1]); x.lineTo(b.ring[j][0], b.ring[j][1]); x.stroke();
       }
@@ -261,7 +269,7 @@
     // rings, every fourth one brighter
     for (const r of pts) {
       const g = Math.round((r.id % 4 === 0 ? 255 : 120) * tb * fogOf(r.z));
-      if (g < 2) continue;
+      if (g < 2 || r.ring.some(q => q[2] < 0)) continue;
       x.strokeStyle = `rgb(${g},${g},${g})`; x.lineWidth = Math.max(0.6, r.ring[0][2] * (r.id % 4 === 0 ? 0.03 : 0.014));
       x.beginPath();
       r.ring.forEach((q, j) => j ? x.lineTo(q[0], q[1]) : x.moveTo(q[0], q[1]));
@@ -270,14 +278,16 @@
   }
 
   // Shade and draw a convex mesh already in world space. faces: index lists. centre: [x,y,z].
-  function drawMesh(x, wv, faces, centre, P, bright, camPos, edge) {
-    const sv = wv.map(v => P(v[0], v[1], v[2]));
+  // T: tunnel space -> camera space, Pc: camera space -> screen.
+  function drawMesh(x, wv, faces, centre, T, Pc, bright, edge) {
+    const cv = wv.map(v => T(v[0], v[1], v[2])), cc = T(centre[0], centre[1], centre[2]);
+    const sv = cv.map(v => Pc(v[0], v[1], v[2]));
     for (const f of faces) {
-      const a = wv[f[0]], b = wv[f[1]], c = wv[f[2]];
+      const a = cv[f[0]], b = cv[f[1]], c = cv[f[2]];
       let n = norm(cross(sub(b, a), sub(c, a)));
-      const fc = [0, 1, 2].map(k => f.reduce((s, i) => s + wv[i][k], 0) / f.length);
-      if (dot(n, sub(fc, centre)) < 0) n = [-n[0], -n[1], -n[2]];
-      if (dot(n, sub(fc, camPos)) >= 0) continue;   // facing away
+      const fc = [0, 1, 2].map(k => f.reduce((s, i) => s + cv[i][k], 0) / f.length);
+      if (dot(n, sub(fc, cc)) < 0) n = [-n[0], -n[1], -n[2]];
+      if (dot(n, fc) >= 0) continue;   // facing away from the camera
       const g = Math.round(255 * clamp(bright * (0.22 + 0.78 * Math.max(0, dot(n, LIGHT))), 0, 1));
       x.fillStyle = x.strokeStyle = `rgb(${g},${g},${g})`;
       x.beginPath();
@@ -348,8 +358,20 @@
   function draw(x, eye, api) {
     const sh = shake > 0 ? shake * 0.12 : 0;
     const cx = cam[0] + rnd(-sh, sh), cy = cam[1] + rnd(-sh, sh);
-    const P = (a, b, c) => api.project(a - cx, b - cy, c, eye);
-    const camPos = [cx, cy, 0];
+    // camera frame on the curve: looking along the tunnel, rolling into the turns
+    const c0 = path(dist), c2 = path(dist + 2), c4 = path(dist + 4);
+    const pos = [c0[0] + cx, c0[1] + cy, dist];
+    const fwd = norm([c2[0] - c0[0], c2[1] - c0[1], 2]);
+    let rt = norm(cross([0, 1, 0], fwd)), up = cross(fwd, rt);
+    const roll = (c4[0] - c0[0]) * 0.12, cr = Math.cos(roll), sr = Math.sin(roll);
+    const r2 = [rt[0] * cr + up[0] * sr, rt[1] * cr + up[1] * sr, rt[2] * cr + up[2] * sr];
+    const u2 = cross(fwd, r2);
+    const T = (a, b, c) => {
+      const q = path(dist + c), d = [a + q[0] - pos[0], b + q[1] - pos[1], c];
+      return [dot(d, r2), dot(d, u2), dot(d, fwd)];
+    };
+    const Pc = (a, b, c) => c < 0.25 ? [0, 0, -1] : api.project(a, b, c, eye);
+    const P = (a, b, c) => { const v = T(a, b, c); return Pc(v[0], v[1], v[2]); };
 
     drawTunnel(x, eye, api, P);
 
@@ -384,14 +406,16 @@
         const k = it.k;
         if (k.z - k.r < 0.35) continue;
         const bright = k.shade * fogOf(k.z) + k.hit * 0.6;
-        drawMesh(x, rockWorld(k), ICO_F, [k.x, k.y, k.z], P, bright, camPos);
+        drawMesh(x, rockWorld(k), ICO_F, [k.x, k.y, k.z], T, Pc, bright);
       } else if (it.s) {
         const s = it.s, a = P(s.x, s.y, s.z), b = P(s.x, s.y, Math.max(SHIP_Z, s.z - 1.6));
+        if (a[2] < 0 || b[2] < 0) continue;
         const g = Math.round(255 * Math.max(0.3, fogOf(s.z)));
         x.strokeStyle = `rgb(${g},${g},${g})`; x.lineWidth = Math.max(1.5, a[2] * 0.05);
         x.beginPath(); x.moveTo(a[0], a[1]); x.lineTo(b[0], b[1]); x.stroke();
       } else if (it.p) {
         const s = it.p, a = P(s.x, s.y, s.z);
+        if (a[2] < 0) continue;
         const g = Math.round(255 * s.b * (s.life / s.max) * fogOf(s.z));
         if (g < 3) continue;
         const r = clamp(a[2] * 0.03, 0.8, 6);
@@ -399,7 +423,7 @@
         x.fillRect(a[0] - r, a[1] - r, r * 2, r * 2);
       } else if (it.ship) {
         const sw = shipWorld();
-        const sv = drawMesh(x, sw, SHIP_F, [ship.x, ship.y, SHIP_Z], P, 0.95, camPos, 90);
+        const sv = drawMesh(x, sw, SHIP_F, [ship.x, ship.y, SHIP_Z], T, Pc, 0.95, 90);
         x.fillStyle = '#9a9a9a'; x.strokeStyle = '#eee'; x.lineWidth = 1.5;
         x.beginPath(); SHIP_FIN.forEach((i, j) => j ? x.lineTo(sv[i][0], sv[i][1]) : x.moveTo(sv[i][0], sv[i][1])); x.closePath(); x.fill(); x.stroke();
         const e = P(ship.x, ship.y + 0.02, SHIP_Z - 0.27), fl = 0.7 + 0.3 * Math.sin(time * 40);
@@ -420,6 +444,7 @@
     defaults: { conv: 5 },
     controls: [
       { id: 'gspeed', label: 'Game speed', min: 0.5, max: 1.5, step: 0.05, value: 1, fmt: v => Math.round(v * 100) + '%' },
+      { id: 'bend', label: 'Tunnel bends', min: 0, max: 1.5, step: 0.05, value: 1, fmt: v => Math.round(v * 100) + '%' },
       { id: 'tunnel', label: 'Tunnel brightness', min: 0, max: 1, step: 0.05, value: 0.55, fmt: v => Math.round(v * 100) + '%' },
     ],
     update, draw,
