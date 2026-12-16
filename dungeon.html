@@ -1,0 +1,1617 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dungeon crawl</title>
+<meta name="claude:search" content="A red/blue 3D anaglyph top-down dungeon crawler in the style of classic overhead adventure games. Every floor is a new procedural dungeon of rooms joined by doors: fight slimes, bats, eyes and knights with a sword, find small keys and a boss key, push blocks onto plates, light braziers against the clock, bomb cracked walls to find secret rooms, then beat the guardian and take the stairs down. Walls rise out of the screen and bats fly in front of it. Gamepad (A sword, B interact or use item, hold B for map and items) or keyboard.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&family=Inter+Tight:wght@700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="css/demo.css">
+</head>
+<body>
+<canvas class="stage" id="stage"></canvas>
+
+<div class="ui hidden" id="ui">
+  <h1>Dungeon crawl</h1>
+  <p>Explore a new dungeon on every floor. Find keys, solve the puzzle rooms, beat the guardian and take the stairs down.</p>
+  <p><b>Gamepad:</b> D-pad move · A sword · B interact or use item · hold B map and items · Start menu · Select this panel<br>
+     <b>Keyboard:</b> arrows move · Z sword · X interact (hold for menu) · Enter menu · H this panel</p>
+  <div id="controls"></div>
+  <div class="row">
+    <button class="btn" id="fs" type="button">Full screen</button>
+    <button class="btn" id="hide" type="button">Hide panel</button>
+  </div>
+  <div class="row"><a class="btn" href="gamepad.html">Gamepad setup</a><a class="btn" href="calibration.html">Calibrate</a><a class="btn" href="index.html">All demos</a></div>
+</div>
+<div class="err" id="err"><p>WebGL is not available in this browser, so this game can't run.</p></div>
+
+<script src="js/settings.js"></script>
+<script src="js/gamepad.js"></script>
+<script src="js/demo.js"></script>
+<script>
+{
+  const G = window.GamepadInput;
+
+  // ---------------------------------------------------------------------------
+  // Constants
+  // ---------------------------------------------------------------------------
+  const RW = 15, RH = 11;                 // room size in tiles, walls included
+  const GW = 7, GH = 7;                   // dungeon grid in rooms
+  const FLOOR = 0, WALL = 1, PILLAR = 2, DOOR = 3;
+  const FLOOR_Z = 6.5;                    // camera distance to the floor (world units)
+  const WALL_H = 1.25, PILLAR_H = 0.6;    // heights rise toward the viewer
+  const YOFF = 0.62;                      // shift the room down to leave a HUD band (tiles)
+  const DIR = { n: [0, -1], s: [0, 1], w: [-1, 0], e: [1, 0] };
+  const DIRS = ['n', 'e', 's', 'w'];
+  const OPP = { n: 's', s: 'n', w: 'e', e: 'w' };
+  const BIT = { n: 1, e: 2, s: 4, w: 8 };
+  const DOOR_T = { n: [7, 0], s: [7, 10], w: [0, 5], e: [14, 5] };
+  const INNER = new Set(['7,1', '7,9', '1,5', '13,5']);
+  const RESERVED = new Set(['7,1', '7,2', '7,9', '7,8', '1,5', '2,5', '13,5', '12,5']);
+  const HOLD_B = 0.35, PLAYER_R = 0.3, SPEED = 4.3, ATK = 0.26;
+  const BEST_KEY = 'anaglyph.dungeon.best';
+
+  const rnd = (a, b) => a + Math.random() * (b - a);
+  const ri = (a, b) => Math.floor(a + Math.random() * (b - a + 1));
+  const pick = a => a[Math.floor(Math.random() * a.length)];
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  const shuffle = a => { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
+  const rkey = (x, y) => x + ',' + y;
+  const gs = v => { const c = Math.round(clamp(v, 0, 1) * 255); return `rgb(${c},${c},${c})`; };
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const lp = (p, q, t) => [lerp(p[0], q[0], t), lerp(p[1], q[1], t)];
+  function segDist(px, py, x0, y0, x1, y1) {
+    const dx = x1 - x0, dy = y1 - y0, l2 = dx * dx + dy * dy || 1;
+    const t = clamp(((px - x0) * dx + (py - y0) * dy) / l2, 0, 1);
+    return Math.hypot(px - x0 - dx * t, py - y0 - dy * t);
+  }
+
+  const SIGN_TEXT = 'Welcome, explorer!\nA (Z key) swings your sword. B (X key) opens chests, reads signs, pushes blocks and lights braziers. With nothing in front of you, B uses your item.\nHold B for the map and your items.';
+
+  // ---------------------------------------------------------------------------
+  // Dungeon generation
+  // ---------------------------------------------------------------------------
+  function genDungeon(n, hasBoom) {
+    for (let i = 0; i < 400; i++) { const d = tryDungeon(n, hasBoom); if (d) return d; }
+    throw new Error('dungeon generation failed');
+  }
+
+  function tryDungeon(n, hasBoom) {
+    const target = Math.min(18, 7 + n * 2);
+    const rooms = new Map();
+    const mk = (x, y, parent) => {
+      const r = { x, y, doors: {}, parent, depth: parent ? parent.depth + 1 : 0, rewards: [], kind: 'enemies',
+        objects: [], spec: [], lane: new Set(), visited: false, cleared: false, solved: false, trap: false, shut: false, armed: false };
+      rooms.set(rkey(x, y), r); return r;
+    };
+    const start = mk(3, GH - 1, null);
+    const list = [start];
+    for (let guard = 0; list.length < target && guard < 4000; guard++) {
+      const a = Math.random() < 0.6 ? list[Math.max(0, list.length - 1 - ri(0, 2))] : pick(list);
+      const d = pick(DIRS), nx = a.x + DIR[d][0], ny = a.y + DIR[d][1];
+      if (nx < 0 || ny < 0 || nx >= GW || ny >= GH || rooms.has(rkey(nx, ny))) continue;
+      if (a !== start && Object.keys(a.doors).length >= 3) continue;
+      const b = mk(nx, ny, a);
+      const door = { type: 'open', open: true };
+      a.doors[d] = door; b.doors[OPP[d]] = door;
+      list.push(b);
+    }
+    if (list.length < target) return null;
+    let boss = start; for (const r of list) if (r.depth > boss.depth) boss = r;
+    if (boss.depth < (n === 1 ? 3 : 4)) return null;
+    const path = []; for (let r = boss; r; r = r.parent) path.unshift(r);
+    const doorBetween = (a, b) => { for (const d of DIRS) if (a.x + DIR[d][0] === b.x && a.y + DIR[d][1] === b.y) return a.doors[d]; };
+    const L = path.length - 1;
+    const bossDoor = doorBetween(path[L - 1], boss); bossDoor.type = 'boss'; bossDoor.open = false;
+
+    // small locked doors on the main path, never the first or the boss edge
+    const nl = L >= 5 && n >= 2 ? 2 : L >= 3 ? 1 : 0;
+    const cand = []; for (let e = 1; e <= L - 2; e++) cand.push(e);
+    const idx = shuffle(cand).slice(0, nl).sort((a, b) => a - b);
+    const locks = idx.map(e => { const dd = doorBetween(path[e], path[e + 1]); dd.type = 'locked'; dd.open = false; return dd; });
+
+    const reach = () => {
+      const seen = new Set([start]), q = [start];
+      while (q.length) {
+        const r = q.shift();
+        for (const d of DIRS) {
+          const dr = r.doors[d]; if (!dr || !dr.open) continue;
+          const o = rooms.get(rkey(r.x + DIR[d][0], r.y + DIR[d][1]));
+          if (o && !seen.has(o)) { seen.add(o); q.push(o); }
+        }
+      }
+      return seen;
+    };
+    const place = (rew, pool) => {
+      let c = pool.filter(r => r !== start && r !== boss && !r.rewards.length);
+      if (!c.length) c = pool.filter(r => r !== start && r !== boss);
+      if (!c.length) return false;
+      pick(c).rewards.push(rew); return true;
+    };
+    // Each key goes in the part of the dungeon you can reach before its door,
+    // so the dungeon can always be finished whatever order you explore in.
+    let prev = new Set();
+    for (let i = 0; i <= locks.length; i++) {
+      const reg = reach();
+      const fresh = [...reg].filter(r => !prev.has(r));
+      const rew = i < locks.length ? 'key' : 'bosskey';
+      if (!place(rew, fresh) && !place(rew, [...reg])) return null;
+      if (i < locks.length) locks[i].open = true;
+      prev = reg;
+    }
+    for (const l of locks) l.open = false;
+    const early = [...reach()];
+    const all = list.filter(r => r !== start && r !== boss);
+    if (!place(hasBoom ? 'potion' : 'boom', early)) place(hasBoom ? 'potion' : 'boom', all);
+    place('map', all);
+    if (Math.random() < 0.4) place('potion', all);
+
+    // a secret room behind a cracked wall
+    const sc = [];
+    for (const r of list) {
+      if (r === boss) continue;
+      for (const d of DIRS) {
+        if (r.doors[d]) continue;
+        const nx = r.x + DIR[d][0], ny = r.y + DIR[d][1];
+        if (nx >= 0 && ny >= 0 && nx < GW && ny < GH && !rooms.has(rkey(nx, ny))) sc.push([r, d, nx, ny]);
+      }
+    }
+    if (sc.length) {
+      const [r, d, nx, ny] = pick(sc);
+      const s = mk(nx, ny, r); s.secret = true; s.kind = 'secret';
+      const door = { type: 'bomb', open: false };
+      r.doors[d] = door; s.doors[OPP[d]] = door;
+      s.rewards.push(pick(['heartc', 'heartc', 'bombs', 'potion']));
+    }
+
+    for (const r of rooms.values()) {
+      if (r === start) r.kind = 'start';
+      else if (r === boss) { r.kind = 'boss'; r.trap = true; }
+      else if (r.secret) { /* kind set */ }
+      else if (r.rewards.length) r.kind = pick(['blocks', 'blocks', 'torches', 'torches', 'trap', 'trap', 'guarded']);
+      else {
+        const u = Math.random();
+        r.kind = u < 0.62 ? 'enemies' : u < 0.78 ? 'pots' : (Math.random() < 0.5 ? 'blocks' : 'torches');
+        if (r.kind === 'blocks' || r.kind === 'torches') r.rewards.push(pick(['gems', 'bombs']));
+      }
+      if (r.kind === 'trap') r.trap = true;
+      if (!buildRoom(r, n)) return null;
+    }
+    return { rooms, start, boss, n };
+  }
+
+  function free(r, x, y) {
+    return x >= 1 && y >= 1 && x <= RW - 2 && y <= RH - 2 && r.grid[y * RW + x] === FLOOR &&
+      !RESERVED.has(rkey(x, y)) && !r.lane.has(rkey(x, y)) && !r.objects.some(o => o.x === x && o.y === y);
+  }
+  function randFree(r, ok) {
+    for (let i = 0; i < 300; i++) {
+      const x = ri(1, RW - 2), y = ri(1, RH - 2);
+      if (free(r, x, y) && (!ok || ok(x, y))) return [x, y];
+    }
+    return null;
+  }
+
+  function buildRoom(r, n) {
+    for (let tries = 0; tries < 70; tries++) {
+      if (tries === 45 && (r.kind === 'blocks' || r.kind === 'torches')) r.kind = r.trap ? 'trap' : 'guarded';
+      const grid = new Uint8Array(RW * RH);
+      for (let y = 0; y < RH; y++) for (let x = 0; x < RW; x++) grid[y * RW + x] = (x === 0 || y === 0 || x === RW - 1 || y === RH - 1) ? WALL : FLOOR;
+      for (const d of DIRS) if (r.doors[d]) { const [x, y] = DOOR_T[d]; grid[y * RW + x] = DOOR; }
+      r.grid = grid; r.objects = []; r.spec = []; r.lane = new Set();
+      if (!['boss', 'secret', 'start'].includes(r.kind) && tries < 30) obstacles(grid, r.kind);
+      if (fillRoom(r, n) && validRoom(r)) { spawnSpec(r, n); return true; }
+    }
+    return false;
+  }
+
+  function obstacles(grid, kind) {
+    const set = (x, y) => { if (!RESERVED.has(rkey(x, y))) grid[y * RW + x] = PILLAR; };
+    const mirror = (x, y) => { set(x, y); set(14 - x, y); set(x, 10 - y); set(14 - x, 10 - y); };
+    const u = Math.random();
+    if (u < 0.2) return;
+    const puzzle = kind === 'blocks' || kind === 'torches';
+    if (!puzzle && u < 0.35) { for (let x = ri(2, 3); x <= 5; x++) mirror(x, 3); return; }
+    const pairs = ri(1, puzzle ? 1 : 3);
+    for (let i = 0; i < pairs; i++) mirror(ri(2, 6), ri(2, 4));
+    if (!puzzle && Math.random() < 0.3) for (let y = 4; y <= 6; y++) for (let x = 6; x <= 8; x++) set(x, y);
+  }
+
+  function addChests(r, hidden) {
+    const spots = [[7, 5], [6, 5], [8, 5], [7, 4], [7, 6], [5, 5], [9, 5]];
+    for (const c of r.rewards) {
+      const s = spots.find(([x, y]) => free(r, x, y)) || randFree(r);
+      if (!s) return false;
+      r.objects.push({ type: 'chest', x: s[0], y: s[1], content: c, hidden, opened: false });
+    }
+    return true;
+  }
+
+  function placeBlockPair(r) {
+    for (let i = 0; i < 120; i++) {
+      const d = pick(DIRS), [dx, dy] = DIR[d], k = ri(2, 4);
+      const bx = ri(2, RW - 3), by = ri(2, RH - 3);
+      const px = bx + dx * k, py = by + dy * k;
+      if (px < 2 || py < 2 || px > RW - 3 || py > RH - 3) continue;
+      let ok = free(r, bx - dx, by - dy);
+      for (let j = 0; j <= k && ok; j++) ok = free(r, bx + dx * j, by + dy * j);
+      if (!ok) continue;
+      r.objects.push({ type: 'plate', x: px, y: py });
+      r.objects.push({ type: 'block', x: bx, y: by, hx: bx, hy: by, px, py, anim: 0 });
+      r.lane.add(rkey(bx - dx, by - dy));
+      for (let j = 1; j < k; j++) r.lane.add(rkey(bx + dx * j, by + dy * j));
+      return true;
+    }
+    return false;
+  }
+
+  function fillRoom(r, n) {
+    switch (r.kind) {
+      case 'start':
+        r.objects.push({ type: 'sign', x: 5, y: 6, text: SIGN_TEXT });
+        r.objects.push({ type: 'brazier', x: 4, y: 2, lit: Infinity, deco: true }, { type: 'brazier', x: 10, y: 2, lit: Infinity, deco: true });
+        return true;
+      case 'blocks': {
+        const nb = n >= 3 && Math.random() < 0.5 ? 2 : 1;
+        for (let i = 0; i < nb; i++) if (!placeBlockPair(r)) return false;
+        return addChests(r, true);
+      }
+      case 'torches': {
+        const sets = [[[3, 3], [11, 7], [11, 3], [3, 7]], [[4, 2], [10, 2], [4, 8], [10, 8]], [[3, 2], [11, 8], [3, 8], [11, 2]]];
+        const cnt = Math.min(4, 2 + (n >= 2 ? ri(0, 2) : ri(0, 1)));
+        const pts = pick(sets).slice(0, cnt);
+        for (const [x, y] of pts) { if (!free(r, x, y)) return false; r.objects.push({ type: 'brazier', x, y, lit: 0 }); }
+        r.torchTime = 5 + cnt * 3.5;
+        return addChests(r, true);
+      }
+      case 'trap': return addChests(r, true);
+      case 'boss': return true;
+      default: {
+        if (!addChests(r, false)) return false;
+        const pots = r.kind === 'pots' ? ri(4, 7) : r.kind === 'secret' ? 4 : (Math.random() < 0.4 ? ri(1, 3) : 0);
+        for (let i = 0; i < pots; i++) { const s = randFree(r); if (s) r.objects.push({ type: 'pot', x: s[0], y: s[1] }); }
+        return true;
+      }
+    }
+  }
+
+  // Every open floor tile must be reachable, every chest/sign/brazier must have a
+  // reachable side, and the room must stay connected once the blocks sit on their plates.
+  function validRoom(r) {
+    const solve = moved => {
+      const solid = new Uint8Array(RW * RH);
+      for (let i = 0; i < RW * RH; i++) solid[i] = r.grid[i] !== FLOOR ? 1 : 0;
+      for (const o of r.objects) {
+        if (o.type === 'plate') continue;
+        if (o.type === 'block' && moved) solid[o.py * RW + o.px] = 1;
+        else solid[o.y * RW + o.x] = 1;
+      }
+      const seen = new Uint8Array(RW * RH), q = [7 + 1 * RW];
+      seen[q[0]] = 1;
+      while (q.length) {
+        const i = q.pop(), x = i % RW, y = (i / RW) | 0;
+        for (const d of DIRS) {
+          const nx = x + DIR[d][0], ny = y + DIR[d][1], j = ny * RW + nx;
+          if (nx < 1 || ny < 1 || nx > RW - 2 || ny > RH - 2 || seen[j] || solid[j]) continue;
+          seen[j] = 1; q.push(j);
+        }
+      }
+      for (let i = 0; i < RW * RH; i++) if (!solid[i] && !seen[i]) return null;
+      return seen;
+    };
+    const seen = solve(false);
+    if (!seen) return false;
+    for (const o of r.objects) {
+      if (o.type === 'plate' || o.type === 'block') continue;
+      if (!DIRS.some(d => seen[(o.y + DIR[d][1]) * RW + o.x + DIR[d][0]])) return false;
+    }
+    if (r.objects.some(o => o.type === 'block') && !solve(true)) return false;
+    return true;
+  }
+
+  function spawnSpec(r, n) {
+    if (r.kind === 'boss') { r.spec.push({ type: 'boss', x: 7.5, y: 4.5 }); return; }
+    const C = { trap: 3 + Math.min(n, 4), guarded: 2 + ri(0, Math.min(n, 3)), enemies: ri(2, 3 + Math.min(n, 4)), pots: ri(0, 2),
+      blocks: n >= 2 ? ri(0, n - 1) : 0, torches: n >= 2 ? ri(0, Math.min(2, n - 1)) : 0 };
+    const cnt = Math.min(8, C[r.kind] || 0);
+    const pool = ['slime', 'slime', 'bat'];
+    if (n >= 2) pool.push('eye', 'slime');
+    if (n >= 3) pool.push('knight', 'knight', 'eye');
+    if (n >= 4) pool.push('bat', 'knight');
+    const t1 = pick(pool), t2 = pick(pool);
+    for (let i = 0; i < cnt; i++) {
+      const s = randFree(r, (x, y) => DIRS.every(d => Math.hypot(x - DOOR_T[d][0], y - DOOR_T[d][1]) >= 3.5) && !r.spec.some(e => Math.abs(e.x - 0.5 - x) + Math.abs(e.y - 0.5 - y) < 1));
+      if (s) r.spec.push({ type: i % 2 ? t2 : t1, x: s[0] + 0.5, y: s[1] + 0.5 });
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Game state
+  // ---------------------------------------------------------------------------
+  let state = 'title';   // title | play | scroll | menu | msg | dying | over | descend
+  let floorN = 1, dun = null, room = null, player = null;
+  let enemies = [], shots = [], pickups = [], parts = [], bombs = [], blasts = [], boom = null;
+  let scroll = null, msgs = [], msgT = 0, menuIdx = 0, banner = null, dieT = 0, descT = 0, descDone = false;
+  let bHeld = 0, bArmed = false, shake = 0, flash = 0, time = 0;
+  let input = { pressed: {}, x: 0, y: 0 };
+  let best = +localStorage.getItem(BEST_KEY) || 0;
+
+  function newPlayer() {
+    return { x: 7.5, y: 8.3, f: 'n', hp: 6, maxHp: 6, keys: 0, bossKey: false, hasMap: false, bombs: 4, potions: 0, gems: 0,
+      hasBoom: false, equip: 'bomb', inv: 0, kbx: 0, kby: 0, kbt: 0, atk: 0, hits: null, pushT: 0, walk: 0 };
+  }
+  function clearLive() { enemies = []; shots = []; pickups = []; parts = []; bombs = []; blasts = []; boom = null; }
+
+  function startFloor(n) {
+    floorN = n;
+    dun = genDungeon(n, player.hasBoom);
+    player.keys = 0; player.bossKey = false; player.hasMap = false;
+    room = dun.start; player.x = 7.5; player.y = 8.3; player.f = 'n'; player.inv = 0; player.kbt = 0; player.atk = 0;
+    clearLive(); enterRoom(room);
+    banner = { text: 'FLOOR ' + n, sub: n === 1 ? 'Find the boss key and beat the guardian' : 'Deeper and darker', t: 2.8 };
+    if (n > best) { best = n; try { localStorage.setItem(BEST_KEY, String(best)); } catch (e) {} }
+  }
+  function newGame() { player = newPlayer(); startFloor(1); state = 'play'; }
+
+  function enterRoom(r) {
+    r.visited = true;
+    if (!r.solved) for (const o of r.objects) {
+      if (o.type === 'block') { o.x = o.hx; o.y = o.hy; o.anim = 0; }
+      if (o.type === 'brazier' && !o.deco) o.lit = 0;
+    }
+    enemies = r.cleared ? [] : r.spec.map(makeEnemy);
+    if (!enemies.length) { r.cleared = true; if (r.trap) reveal(r, true); }
+    r.armed = r.trap && enemies.length > 0;
+    r.shut = false;
+    if (r.kind === 'boss' && enemies.length) banner = { text: 'GUARDIAN', sub: 'of floor ' + floorN, t: 2.2 };
+  }
+
+  function go(d) {
+    const nr = dun.rooms.get(rkey(room.x + DIR[d][0], room.y + DIR[d][1]));
+    if (!nr) { player.x = clamp(player.x, 0.4, RW - 0.4); player.y = clamp(player.y, 0.4, RH - 0.4); return; }
+    let lx = player.x, ly = player.y;
+    if (d === 'e') lx = 0.55; if (d === 'w') lx = RW - 0.55; if (d === 's') ly = 0.55; if (d === 'n') ly = RH - 0.55;
+    if (DIR[d][0]) ly = 5.5; else lx = 7.5;
+    scroll = { from: room, to: nr, t: 0, dur: 0.6,
+      p0: [room.x * RW + player.x, room.y * RH + player.y], p1: [nr.x * RW + lx, nr.y * RH + ly], lx, ly };
+    clearLive(); state = 'scroll'; player.atk = 0; player.kbt = 0; player.pushT = 0;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Collision
+  // ---------------------------------------------------------------------------
+  function doorDirAt(tx, ty) {
+    if (tx === 7 && ty <= 0) return 'n';
+    if (tx === 7 && ty >= RH - 1) return 's';
+    if (ty === 5 && tx <= 0) return 'w';
+    if (ty === 5 && tx >= RW - 1) return 'e';
+    return null;
+  }
+  function doorPassable(r, d) { const door = d && r.doors[d]; return !!door && door.open && !r.shut; }
+  function objSolid(o) { return o.type === 'block' || o.type === 'pot' || o.type === 'brazier' || o.type === 'sign' || (o.type === 'chest' && !o.hidden); }
+  function objAt(r, tx, ty) { return r.objects.find(o => o.x === tx && o.y === ty && objSolid(o)); }
+
+  // kind: player | enemy | fly
+  function solidAt(r, tx, ty, kind) {
+    if (tx < 0 || ty < 0 || tx >= RW || ty >= RH) { const d = doorDirAt(tx, ty); return !(kind === 'player' && doorPassable(r, d)); }
+    const g = r.grid[ty * RW + tx];
+    if (g === WALL) return true;
+    if (g === DOOR) return !(kind === 'player' && doorPassable(r, doorDirAt(tx, ty)));
+    if (kind === 'fly') return false;
+    if (g === PILLAR) return true;
+    return !!objAt(r, tx, ty);
+  }
+  function boxBlocked(x, y, rad, kind) {
+    for (let ty = Math.floor(y - rad); ty <= Math.floor(y + rad); ty++)
+      for (let tx = Math.floor(x - rad); tx <= Math.floor(x + rad); tx++)
+        if (solidAt(room, tx, ty, kind)) return true;
+    return false;
+  }
+  // Move along one axis; returns true when blocked. nudge slides the mover round
+  // corners so lining up with a one-tile doorway is easy.
+  function moveAxis(a, d, axis, rad, kind, nudge) {
+    if (!d) return false;
+    const ox = a.x, oy = a.y;
+    if (axis === 0) a.x += d; else a.y += d;
+    if (!boxBlocked(a.x, a.y, rad, kind)) return false;
+    if (axis === 0) { a.x = d > 0 ? Math.floor(a.x + rad) - rad - 0.001 : Math.floor(a.x - rad) + 1 + rad + 0.001; if (d > 0 ? a.x < ox : a.x > ox) a.x = ox; }
+    else { a.y = d > 0 ? Math.floor(a.y + rad) - rad - 0.001 : Math.floor(a.y - rad) + 1 + rad + 0.001; if (d > 0 ? a.y < oy : a.y > oy) a.y = oy; }
+    if (boxBlocked(a.x, a.y, rad, kind)) { a.x = ox; a.y = oy; }
+    if (nudge) {
+      if (axis === 0) {
+        const tx = Math.floor(d > 0 ? a.x + rad + 0.05 : a.x - rad - 0.05), ty = Math.floor(a.y), off = ty + 0.5 - a.y;
+        if (Math.abs(off) > 0.01 && !solidAt(room, tx, ty, kind)) { const s = Math.sign(off) * Math.min(Math.abs(off), nudge); a.y += s; if (boxBlocked(a.x, a.y, rad, kind)) a.y -= s; }
+      } else {
+        const ty = Math.floor(d > 0 ? a.y + rad + 0.05 : a.y - rad - 0.05), tx = Math.floor(a.x), off = tx + 0.5 - a.x;
+        if (Math.abs(off) > 0.01 && !solidAt(room, tx, ty, kind)) { const s = Math.sign(off) * Math.min(Math.abs(off), nudge); a.x += s; if (boxBlocked(a.x, a.y, rad, kind)) a.x -= s; }
+      }
+    }
+    return true;
+  }
+  function unstick() {
+    if (!boxBlocked(player.x, player.y, PLAYER_R, 'player')) return;
+    for (let rad = 0.5; rad < 4; rad += 0.5) for (let a = 0; a < 8; a++) {
+      const x = player.x + Math.cos(a * Math.PI / 4) * rad, y = player.y + Math.sin(a * Math.PI / 4) * rad;
+      if (x > 1.3 && y > 1.3 && x < RW - 1.3 && y < RH - 1.3 && !boxBlocked(x, y, PLAYER_R, 'player')) { player.x = x; player.y = y; return; }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Enemies
+  // ---------------------------------------------------------------------------
+  const EDEF = {
+    slime:  { hp: 1, r: 0.32, h: 0.15, dmg: 1 },
+    bat:    { hp: 1, r: 0.28, h: 0.95, dmg: 1, fly: true },
+    eye:    { hp: 2, r: 0.36, h: 0.4, dmg: 1 },
+    knight: { hp: 3, r: 0.36, h: 0.38, dmg: 2 },
+    boss:   { hp: 14, r: 0.95, h: 0.5, dmg: 2 },
+  };
+  function makeEnemy(s) {
+    const d = EDEF[s.type];
+    const hp = d.hp + (s.type === 'slime' && floorN >= 3 ? 1 : 0) + (s.type === 'boss' ? floorN * 4 : 0) + (s.type === 'knight' && floorN >= 5 ? 1 : 0);
+    return { type: s.type, x: s.x, y: s.y, hp, maxHp: hp, r: d.r, h: d.h, dmg: d.dmg, fly: !!d.fly, vx: 0, vy: 0, tx: 0, ty: 0,
+      t: rnd(0.4, 1.2), fire: rnd(1.2, 2.6), stun: 0, inv: 0, kbx: 0, kby: 0, kbt: 0, phase: rnd(0, 6.28), dir: pick(DIRS),
+      mode: s.type === 'boss' ? 'walk' : 'idle', hop: 0 };
+  }
+  function moveE(e, dx, dy) {
+    const kind = e.fly ? 'fly' : 'enemy', rad = e.r * 0.9;
+    const a = moveAxis(e, dx, 0, rad, kind, 0), b = moveAxis(e, dy, 1, rad, kind, 0);
+    return a || b;
+  }
+  function shoot(x, y, ang, sp) { shots.push({ x, y, vx: Math.cos(ang) * sp, vy: Math.sin(ang) * sp, r: 0.14, t: 0 }); }
+
+  const AI = {
+    slime(e, dt) {
+      if (e.mode === 'hop') {
+        moveE(e, e.vx * dt, e.vy * dt); e.hop = clamp(e.t / 0.4, 0, 1);
+        if (e.t <= 0) { e.mode = 'idle'; e.t = rnd(0.35, 1.0); e.hop = 0; }
+      } else if (e.t <= 0) {
+        const a = Math.random() < 0.65 ? Math.atan2(player.y - e.y, player.x - e.x) + rnd(-0.5, 0.5) : rnd(0, 6.283);
+        const sp = 2.6 + Math.min(floorN, 5) * 0.15;
+        e.vx = Math.cos(a) * sp; e.vy = Math.sin(a) * sp; e.mode = 'hop'; e.t = 0.4;
+      }
+    },
+    bat(e, dt) {
+      if (e.t <= 0) {
+        e.t = rnd(0.5, 1.2);
+        const chase = Math.random() < 0.6;
+        const a = chase ? Math.atan2(player.y - e.y, player.x - e.x) + rnd(-0.7, 0.7) : rnd(0, 6.283);
+        e.tx = Math.cos(a); e.ty = Math.sin(a);
+        if (!chase && Math.random() < 0.3) e.tx = e.ty = 0;
+      }
+      const sp = 2.8 + Math.min(floorN, 5) * 0.1, k = Math.min(1, dt * 3);
+      e.vx += (e.tx * sp - e.vx) * k; e.vy += (e.ty * sp - e.vy) * k;
+      if (moveE(e, e.vx * dt, e.vy * dt)) { e.tx = -e.tx; e.ty = -e.ty; e.vx = -e.vx; e.vy = -e.vy; }
+    },
+    eye(e, dt) {
+      if (e.t <= 0) { e.t = rnd(1, 2.5); const a = rnd(0, 6.283); e.tx = Math.cos(a) * 0.6; e.ty = Math.sin(a) * 0.6; }
+      if (moveE(e, e.tx * dt, e.ty * dt)) { e.tx = -e.tx; e.ty = -e.ty; }
+      e.fire -= dt;
+      if (e.fire <= 0) {
+        shoot(e.x, e.y, Math.atan2(player.y - e.y, player.x - e.x), 4.2 + Math.min(floorN, 5) * 0.2);
+        e.fire = Math.max(1.3, 2.6 - floorN * 0.2) + rnd(0, 0.8); sfx('shoot');
+      }
+    },
+    knight(e, dt) {
+      const dx = player.x - e.x, dy = player.y - e.y;
+      if (e.mode !== 'charge' && e.mode !== 'wind' && ((Math.abs(dx) < 0.45 && Math.abs(dy) < 6) || (Math.abs(dy) < 0.45 && Math.abs(dx) < 6))) {
+        e.mode = 'wind'; e.t = 0.32;
+        e.dir = Math.abs(dx) < 0.45 ? (dy > 0 ? 's' : 'n') : (dx > 0 ? 'e' : 'w');
+      }
+      if (e.mode === 'wind') { if (e.t <= 0) { e.mode = 'charge'; e.t = 1.3; } return; }
+      const sp = e.mode === 'charge' ? 4.6 : 1.3, [vx, vy] = DIR[e.dir];
+      const blocked = moveE(e, vx * sp * dt, vy * sp * dt);
+      if (e.mode === 'charge') { if (blocked || e.t <= 0) { e.mode = 'walk'; e.t = rnd(0.7, 1.3); } }
+      else if (blocked || e.t <= 0) { e.mode = 'walk'; e.dir = pick(DIRS); e.t = rnd(0.8, 2.2); }
+    },
+    boss(e, dt) {
+      const dx = player.x - e.x, dy = player.y - e.y, l = Math.hypot(dx, dy) || 1;
+      if (e.mode === 'walk' || e.mode === 'idle') {
+        moveE(e, dx / l * 1.2 * dt, dy / l * 1.2 * dt);
+        if (e.t <= 0) {
+          const opts = ['ring', 'ring', 'charge'];
+          if (e.hp < e.maxHp / 2 && enemies.filter(o => o.type === 'bat' && !o.dead).length < 3) opts.push('spawn');
+          e.next = pick(opts); e.mode = 'wind'; e.t = 0.65;
+        }
+      } else if (e.mode === 'wind') {
+        if (e.t <= 0) {
+          if (e.next === 'ring') {
+            const n = 8 + Math.min(8, floorN * 2), off = rnd(0, 1);
+            for (let i = 0; i < n; i++) shoot(e.x, e.y, (i + off) / n * Math.PI * 2, 3.6);
+            sfx('shoot'); e.mode = 'walk'; e.t = rnd(1.6, 2.6);
+          } else if (e.next === 'charge') {
+            e.cvx = dx / l * 7.5; e.cvy = dy / l * 7.5; e.mode = 'charge'; e.t = 0.9; sfx('charge');
+          } else {
+            for (let i = 0; i < 2; i++) enemies.push(makeEnemy({ type: 'bat', x: e.x + rnd(-1, 1), y: e.y + rnd(-1, 1) }));
+            e.mode = 'walk'; e.t = 2;
+          }
+        }
+      } else if (e.mode === 'charge') {
+        if (moveE(e, e.cvx * dt, e.cvy * dt)) { shake = 0.3; sfx('thud'); e.mode = 'walk'; e.t = rnd(1.2, 2); }
+        else if (e.t <= 0) { e.mode = 'walk'; e.t = rnd(1.2, 2); }
+      }
+    },
+  };
+
+  function hurtEnemy(e, dmg, sx, sy, kb) {
+    if (e.inv > 0 || e.dead) return;
+    e.hp -= dmg; e.inv = e.type === 'boss' ? 0.45 : 0.25;
+    const dx = e.x - sx, dy = e.y - sy, l = Math.hypot(dx, dy) || 1;
+    if (e.type !== 'boss') { e.kbx = dx / l * kb; e.kby = dy / l * kb; e.kbt = 0.15; }
+    sfx('hit'); burst(e.x, e.y, e.h, 6, 1.2, false);
+    if (e.hp <= 0) killEnemy(e);
+  }
+  function killEnemy(e) {
+    e.dead = true;
+    burst(e.x, e.y, e.h, e.type === 'boss' ? 90 : 18, e.type === 'boss' ? 4 : 2, true);
+    sfx(e.type === 'boss' ? 'boom' : 'kill');
+    if (e.type === 'boss') {
+      shake = 0.6; flash = 0.8;
+      pickups.push({ type: 'heartc', x: clamp(e.x, 2, RW - 3), y: clamp(e.y, 2, RH - 3), t: 0, life: Infinity });
+      if (!room.objects.some(o => o.type === 'stairs')) room.objects.push({ type: 'stairs', x: 7, y: 7 });
+      room.solved = true;
+      banner = { text: 'GUARDIAN DEFEATED', sub: 'Take the stairs down', t: 3 };
+      return;
+    }
+    drop(e.x, e.y, 0.55);
+  }
+  function drop(x, y, chance) {
+    const u = Math.random();
+    if (u > chance) return;
+    const type = u < chance * 0.4 ? (player.hp < player.maxHp ? 'heart' : 'gem') : u < chance * 0.85 ? (Math.random() < 0.15 ? 'gem5' : 'gem') : 'bomb';
+    pickups.push({ type, x, y, t: 0, life: 9 });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Player actions
+  // ---------------------------------------------------------------------------
+  function hurtPlayer(dmg, sx, sy) {
+    if (player.inv > 0 || state !== 'play') return;
+    player.hp -= dmg; player.inv = 1.0;
+    const dx = player.x - sx, dy = player.y - sy, l = Math.hypot(dx, dy) || 1;
+    player.kbx = dx / l * 8; player.kby = dy / l * 8; player.kbt = 0.16; player.atk = 0;
+    sfx('hurt'); G.rumble(200, 0.6); shake = 0.2;
+    if (player.hp <= 0) { player.hp = 0; state = 'dying'; dieT = 0; sfx('die'); G.rumble(600, 1); }
+  }
+
+  function startAttack() { player.atk = ATK; player.hits = new Set(); sfx('swing'); }
+  function swordSeg() {
+    const [fx, fy] = DIR[player.f], u = 1 - player.atk / ATK;
+    const reach = u < 0.35 ? 0.45 + u / 0.35 * 0.7 : 1.15;
+    return [player.x + fx * 0.25, player.y + fy * 0.25, player.x + fx * reach, player.y + fy * reach];
+  }
+  function swordCheck() {
+    if (player.atk < 0.05) return;
+    const [x0, y0, x1, y1] = swordSeg();
+    for (const e of enemies) if (!e.dead && !player.hits.has(e) && segDist(e.x, e.y, x0, y0, x1, y1) < e.r + 0.18) { player.hits.add(e); hurtEnemy(e, 1, player.x, player.y, 6); }
+    for (const s of shots) if (!s.dead && segDist(s.x, s.y, x0, y0, x1, y1) < 0.3) { s.dead = true; burst(s.x, s.y, 0.4, 5, 1, false); sfx('tink'); }
+    const o = room.objects.find(o => o.type === 'pot' && o.x === Math.floor(x1) && o.y === Math.floor(y1));
+    if (o) breakPot(o);
+  }
+  function breakPot(o) {
+    room.objects.splice(room.objects.indexOf(o), 1);
+    burst(o.x + 0.5, o.y + 0.5, 0.25, 12, 1.6, false); sfx('pot');
+    drop(o.x + 0.5, o.y + 0.5, 0.6);
+  }
+
+  function interact() {
+    const [fx, fy] = DIR[player.f];
+    const tx = Math.floor(player.x + fx * 0.75), ty = Math.floor(player.y + fy * 0.75);
+    const o = objAt(room, tx, ty);
+    if (o) {
+      if (o.type === 'chest') { if (!o.opened) openChest(o); else showMsg('The chest is empty.'); return; }
+      if (o.type === 'sign') { showMsg(o.text); return; }
+      if (o.type === 'brazier') { if (!(o.lit > 0)) lightBrazier(o); return; }
+      if (o.type === 'block') { pushBlock(o, player.f); return; }
+      if (o.type === 'pot') { breakPot(o); return; }
+    }
+    const d = doorDirAt(tx, ty);
+    if (d && room.grid[ty * RW + tx] === DOOR && !doorPassable(room, d) && tryDoor(d, true)) return;
+    useItem();
+  }
+
+  function tryDoor(d, verbose) {
+    const door = room.doors[d];
+    if (door.open && room.shut) { if (verbose) showMsg('The doors are sealed. Defeat every enemy in the room.'); return true; }
+    if (door.type === 'locked' && !door.open) {
+      if (player.keys > 0) { player.keys--; door.open = true; sfx('unlock'); burst(DOOR_T[d][0] + 0.5, DOOR_T[d][1] + 0.5, 0.8, 14, 1.5, true); }
+      else if (verbose) showMsg('Locked. You need a small key.');
+      return true;
+    }
+    if (door.type === 'boss' && !door.open) {
+      if (player.bossKey) { door.open = true; sfx('unlock'); burst(DOOR_T[d][0] + 0.5, DOOR_T[d][1] + 0.5, 0.8, 24, 2, true); }
+      else if (verbose) showMsg('A heavy door with a big lock. Find the boss key.');
+      return true;
+    }
+    return false;   // cracked walls: fall through, so B drops a bomb next to them
+  }
+
+  function useItem() {
+    if (player.equip === 'boom' && player.hasBoom) {
+      if (boom) return;
+      let dx = input.x, dy = -input.y;
+      if (!dx && !dy) [dx, dy] = DIR[player.f];
+      const l = Math.hypot(dx, dy);
+      boom = { x: player.x, y: player.y, vx: dx / l * 9, vy: dy / l * 9, t: 0, back: false, hit: new Set(), carry: [] };
+      sfx('throw');
+      return;
+    }
+    if (player.bombs <= 0) { sfx('nope'); return; }
+    if (bombs.length >= 2) return;
+    const [fx, fy] = DIR[player.f];
+    let x = player.x + fx * 0.6, y = player.y + fy * 0.6;
+    if (solidAt(room, Math.floor(x), Math.floor(y), 'player') || x < 0.6 || y < 0.6 || x > RW - 0.6 || y > RH - 0.6) { x = player.x; y = player.y; }
+    player.bombs--; bombs.push({ x, y, t: 1.6 }); sfx('place');
+  }
+
+  function explode(x, y) {
+    sfx('boom'); shake = 0.35; flash = 0.5; G.rumble(250, 0.8);
+    burst(x, y, 0.3, 40, 3.2, true);
+    blasts.push({ x, y, t: 0 });
+    for (const e of enemies) if (Math.hypot(e.x - x, e.y - y) < 1.7 + e.r * 0.5) { e.inv = 0; hurtEnemy(e, e.type === 'boss' ? 3 : 2, x, y, 7); }
+    if (Math.hypot(player.x - x, player.y - y) < 1.3) hurtPlayer(1, x, y);
+    for (const o of room.objects.slice()) if (o.type === 'pot' && Math.hypot(o.x + 0.5 - x, o.y + 0.5 - y) < 1.7) breakPot(o);
+    for (const d of DIRS) {
+      const door = room.doors[d];
+      if (door && door.type === 'bomb' && !door.open && Math.hypot(DOOR_T[d][0] + 0.5 - x, DOOR_T[d][1] + 0.5 - y) < 2.1) {
+        door.open = true; sfx('secret'); banner = { text: 'A SECRET PASSAGE', sub: '', t: 2 };
+      }
+    }
+  }
+
+  function pushBlock(o, d) {
+    if (o.anim > 0) return;
+    const [dx, dy] = DIR[d], nx = o.x + dx, ny = o.y + dy;
+    const ok = nx >= 1 && ny >= 1 && nx <= RW - 2 && ny <= RH - 2 && room.grid[ny * RW + nx] === FLOOR && !INNER.has(rkey(nx, ny)) &&
+      !objAt(room, nx, ny) && !enemies.some(e => !e.fly && !e.dead && Math.abs(e.x - nx - 0.5) < 0.5 + e.r && Math.abs(e.y - ny - 0.5) < 0.5 + e.r);
+    if (!ok) { sfx('nope'); return; }
+    o.fx = o.x; o.fy = o.y; o.x = nx; o.y = ny; o.anim = 0.22; sfx('push');
+  }
+  function bumpInto(tx, ty, d) {
+    const o = objAt(room, tx, ty);
+    if (o && o.type === 'block') {
+      const off = DIR[d][0] ? Math.abs(player.y - ty - 0.5) : Math.abs(player.x - tx - 0.5);
+      if (off < 0.4) pushBlock(o, d);
+      return;
+    }
+    const dd = doorDirAt(tx, ty);
+    if (dd && room.grid[ty * RW + tx] === DOOR && !doorPassable(room, dd)) tryDoor(dd, false);
+  }
+  function lightBrazier(o) {
+    o.lit = room.kind === 'torches' && !room.solved ? room.torchTime : Infinity;
+    sfx('fire'); burst(o.x + 0.5, o.y + 0.5, 0.5, 10, 1, true);
+  }
+
+  const ITEMS = {
+    key: ['Small key', 'Opens one locked door. Walk into the door or press B.'],
+    bosskey: ['Boss key', 'Opens the big door to the guardian.'],
+    map: ['Dungeon map', 'Hold B to see every room on this floor.'],
+    boom: ['Boomerang', 'Now on B: tap B to throw it. It stuns enemies and fetches items. Hold B to switch back to bombs.'],
+    potion: ['Red potion', 'Hold B and pick it to refill your hearts.'],
+    heartc: ['Heart container', 'One more heart, and all your hearts are full.'],
+    bombs: ['Five bombs', 'Tap B with bombs equipped to drop one. Cracked walls hide secrets.'],
+    gems: ['Ten gems', 'Shiny.'],
+  };
+  function give(c) {
+    switch (c) {
+      case 'key': player.keys++; break;
+      case 'bosskey': player.bossKey = true; break;
+      case 'map': player.hasMap = true; break;
+      case 'boom': player.hasBoom = true; player.equip = 'boom'; break;
+      case 'potion': player.potions++; break;
+      case 'heartc': player.maxHp += 2; player.hp = player.maxHp; break;
+      case 'bombs': player.bombs = Math.min(30, player.bombs + 5); break;
+      case 'gems': player.gems += 10; break;
+    }
+    const [name, txt] = ITEMS[c];
+    showMsg(name + '!\n' + txt, c);
+  }
+  function openChest(o) { o.opened = true; sfx('chest'); give(o.content); }
+  function collect(it) {
+    it.dead = true;
+    switch (it.type) {
+      case 'heart': player.hp = Math.min(player.maxHp, player.hp + 2); sfx('heal'); break;
+      case 'gem': player.gems += 1; sfx('pick'); break;
+      case 'gem5': player.gems += 5; sfx('pick'); break;
+      case 'bomb': player.bombs = Math.min(30, player.bombs + 2); sfx('pick'); break;
+      case 'heartc': sfx('chest'); give('heartc'); break;
+    }
+  }
+  function reveal(r, quiet) {
+    let any = false;
+    for (const o of r.objects) if (o.type === 'chest' && o.hidden) { o.hidden = false; any = true; if (r === room) burst(o.x + 0.5, o.y + 0.5, 0.4, 16, 1.5, true); }
+    if (any && !quiet) sfx('secret');
+    if (r === room) unstick();
+  }
+  function showMsg(text, item) {
+    msgs.push({ text, item });
+    if (state !== 'msg') { state = 'msg'; msgT = 0; }
+  }
+  function menuItems() {
+    const a = [{ id: 'bomb', name: 'Bombs', n: player.bombs }];
+    if (player.hasBoom) a.push({ id: 'boom', name: 'Boomerang' });
+    a.push({ id: 'potion', name: 'Red potion', n: player.potions });
+    return a;
+  }
+  function openMenu() {
+    state = 'menu'; bArmed = false; sfx('menu');
+    menuIdx = Math.max(0, menuItems().findIndex(i => i.id === player.equip));
+  }
+
+  function burst(x, y, h, n, spd, rise) {
+    for (let i = 0; i < n && parts.length < 600; i++) {
+      const a = rnd(0, 6.283), s = rnd(0.3, 1) * spd, life = rnd(0.3, 0.9);
+      parts.push({ x, y, h, vx: Math.cos(a) * s, vy: Math.sin(a) * s, vh: rise ? rnd(0.8, 3) : rnd(0.5, 2), grav: !rise, life, max: life, b: rnd(0.6, 1) });
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Update
+  // ---------------------------------------------------------------------------
+  function toggleUI() { document.getElementById('ui').classList.toggle('hidden'); }
+
+  function update(dt, api) {
+    time += dt;
+    input = G.read();
+    const p = input.pressed;
+    if (p.select) toggleUI();
+    if (!document.getElementById('ui').classList.contains('hidden')) { bArmed = false; return; }
+    shake = Math.max(0, shake - dt); flash = Math.max(0, flash - dt * 2);
+    if (banner) { banner.t -= dt; if (banner.t <= 0) banner = null; }
+
+    switch (state) {
+      case 'title':
+        if (p.start || p.a) newGame();
+        break;
+      case 'play':
+        updatePlay(dt);
+        break;
+      case 'scroll':
+        scroll.t += dt;
+        if (scroll.t >= scroll.dur) {
+          room = scroll.to; player.x = scroll.lx; player.y = scroll.ly; scroll = null;
+          state = 'play'; enterRoom(room);
+        }
+        break;
+      case 'menu': {
+        const items = menuItems();
+        if (p.up) { menuIdx = (menuIdx + items.length - 1) % items.length; sfx('blip'); }
+        if (p.down) { menuIdx = (menuIdx + 1) % items.length; sfx('blip'); }
+        menuIdx = Math.min(menuIdx, items.length - 1);
+        if (p.a) {
+          const it = items[menuIdx];
+          if (it.id === 'potion') {
+            if (player.potions > 0 && player.hp < player.maxHp) { player.potions--; player.hp = player.maxHp; sfx('heal'); }
+            else sfx('nope');
+          } else { player.equip = it.id; sfx('equip'); }
+        }
+        if (p.b || p.start) { state = 'play'; bArmed = false; }
+        break;
+      }
+      case 'msg':
+        msgT += dt;
+        if (msgT > 0.3 && (p.a || p.b || p.start)) {
+          msgs.shift(); msgT = 0; bArmed = false;
+          if (!msgs.length) state = 'play';
+        }
+        break;
+      case 'dying':
+        dieT += dt;
+        player.f = DIRS[Math.floor(dieT * 10) % 4];
+        updateParts(dt);
+        if (dieT > 1.6) state = 'over';
+        break;
+      case 'over':
+        if (p.a) { player.hp = player.maxHp; startFloor(floorN); state = 'play'; }
+        else if (p.start) newGame();
+        break;
+      case 'descend':
+        descT += dt;
+        if (descT >= 0.8 && !descDone) { descDone = true; startFloor(floorN + 1); }
+        if (descT >= 1.6) state = 'play';
+        break;
+    }
+  }
+
+  function updatePlay(dt) {
+    const p = input.pressed;
+    // B: a tap interacts (on release), holding opens the menu
+    if (p.b) { bHeld = 0; bArmed = true; }
+    if (bArmed && input.b) { bHeld += dt; if (bHeld >= HOLD_B) { openMenu(); return; } }
+    if (bArmed && !input.b) { bArmed = false; interact(); if (state !== 'play') return; }
+    if (p.start) { openMenu(); return; }
+    if (p.a && player.atk <= 0 && player.kbt <= 0) startAttack();
+
+    movePlayer(dt);
+    if (state !== 'play') return;
+
+    if (room.armed && player.x > 1.3 && player.x < RW - 1.3 && player.y > 1.3 && player.y < RH - 1.3) {
+      room.armed = false; room.shut = true; sfx('door');
+    }
+    updateWorld(dt);
+  }
+
+  function movePlayer(dt) {
+    const pl = player;
+    pl.inv = Math.max(0, pl.inv - dt);
+    const held = [];
+    if (input.up) held.push('n'); if (input.down) held.push('s'); if (input.left) held.push('w'); if (input.right) held.push('e');
+    const pr = input.pressed, np = pr.up ? 'n' : pr.down ? 's' : pr.left ? 'w' : pr.right ? 'e' : null;
+    if (pl.atk <= 0) { if (np) pl.f = np; else if (held.length && !held.includes(pl.f)) pl.f = held[0]; }
+
+    let dx = 0, dy = 0;
+    if (pl.atk > 0) { pl.atk -= dt; swordCheck(); }
+    if (pl.kbt > 0) { pl.kbt -= dt; dx = pl.kbx * dt; dy = pl.kby * dt; }
+    else if (pl.atk <= 0 && (input.x || input.y)) {
+      const mx = input.x, my = -input.y, l = Math.hypot(mx, my);
+      dx = mx / l * SPEED * dt; dy = my / l * SPEED * dt; pl.walk += dt;
+    }
+    const nudge = SPEED * dt;
+    const bx = moveAxis(pl, dx, 0, PLAYER_R, 'player', pl.kbt > 0 ? 0 : nudge);
+    const by = moveAxis(pl, dy, 1, PLAYER_R, 'player', pl.kbt > 0 ? 0 : nudge);
+
+    // keep walking into a block or a locked door to push / unlock it
+    const card = held.length === 1 && pl.kbt <= 0 && pl.atk <= 0 ? held[0] : null;
+    if (card && ((DIR[card][0] && bx) || (DIR[card][1] && by))) {
+      pl.pushT += dt;
+      if (pl.pushT > 0.3) {
+        pl.pushT = 0;
+        bumpInto(Math.floor(pl.x + DIR[card][0] * (PLAYER_R + 0.2)), Math.floor(pl.y + DIR[card][1] * (PLAYER_R + 0.2)), card);
+      }
+    } else pl.pushT = 0;
+
+    if (pl.x < 0.2) go('w'); else if (pl.x > RW - 0.2) go('e'); else if (pl.y < 0.2) go('n'); else if (pl.y > RH - 0.2) go('s');
+  }
+
+  function updateParts(dt) {
+    for (const s of parts) {
+      s.x += s.vx * dt; s.y += s.vy * dt; s.h += s.vh * dt; s.life -= dt;
+      if (s.grav) { s.vh -= 7 * dt; if (s.h < 0) { s.h = 0; s.vh *= -0.4; s.vx *= 0.6; s.vy *= 0.6; } }
+    }
+    parts = parts.filter(s => s.life > 0);
+    for (const b of blasts) b.t += dt;
+    blasts = blasts.filter(b => b.t < 0.5);
+  }
+
+  function updateWorld(dt) {
+    // enemies
+    for (const e of enemies) {
+      if (e.dead) continue;
+      e.inv = Math.max(0, e.inv - dt); e.t -= dt; e.phase += dt;
+      if (e.kbt > 0) { e.kbt -= dt; moveE(e, e.kbx * dt, e.kby * dt); continue; }
+      if (e.stun > 0) { e.stun -= dt; continue; }
+      AI[e.type](e, dt);
+      if (Math.hypot(e.x - player.x, e.y - player.y) < e.r + 0.26) hurtPlayer(e.dmg, e.x, e.y);
+      if (state !== 'play') return;
+    }
+    enemies = enemies.filter(e => !e.dead);
+
+    // enemy shots; the shield blocks shots that hit you from the front
+    const [fx, fy] = DIR[player.f];
+    for (const s of shots) {
+      s.x += s.vx * dt; s.y += s.vy * dt; s.t += dt;
+      if (solidAt(room, Math.floor(s.x), Math.floor(s.y), 'enemy')) { s.dead = true; burst(s.x, s.y, 0.4, 4, 1, false); continue; }
+      const d = Math.hypot(s.x - player.x, s.y - player.y), sp = Math.hypot(s.vx, s.vy) || 1;
+      if (d < 0.55 && player.atk <= 0 && (fx * s.vx + fy * s.vy) / sp < -0.7 && player.kbt <= 0) { s.dead = true; sfx('tink'); burst(s.x, s.y, 0.4, 6, 1.2, false); }
+      else if (d < 0.28 + s.r) { s.dead = true; hurtPlayer(1, s.x - s.vx, s.y - s.vy); }
+    }
+    shots = shots.filter(s => !s.dead && s.t < 6);
+
+    // boomerang
+    if (boom) {
+      boom.t += dt;
+      if (!boom.back) {
+        boom.x += boom.vx * dt; boom.y += boom.vy * dt;
+        if (boom.t > 0.38 || solidAt(room, Math.floor(boom.x), Math.floor(boom.y), 'enemy')) boom.back = true;
+      } else {
+        const dx = player.x - boom.x, dy = player.y - boom.y, l = Math.hypot(dx, dy);
+        if (l < 0.4) { for (const it of boom.carry) collect(it); boom = null; }
+        else { boom.x += dx / l * 10 * dt; boom.y += dy / l * 10 * dt; }
+      }
+      if (boom) {
+        for (const e of enemies) {
+          if (boom.hit.has(e) || Math.hypot(e.x - boom.x, e.y - boom.y) > e.r + 0.25) continue;
+          boom.hit.add(e); boom.back = true;
+          if (e.type === 'bat') hurtEnemy(e, 1, boom.x, boom.y, 4);
+          else if (e.type === 'boss') sfx('tink');
+          else { e.stun = 2.5; sfx('stun'); }
+        }
+        for (const it of pickups) if (!it.carried && !it.dead && Math.hypot(it.x - boom.x, it.y - boom.y) < 0.45) { it.carried = true; boom.carry.push(it); }
+      }
+    }
+
+    // pickups
+    for (const it of pickups) {
+      if (it.dead) continue;
+      it.t += dt;
+      if (it.carried) { if (boom) { it.x = boom.x; it.y = boom.y; } continue; }
+      if (it.t > it.life) it.dead = true;
+      else if (Math.hypot(it.x - player.x, it.y - player.y) < 0.5) { collect(it); if (state !== 'play') break; }
+    }
+    pickups = pickups.filter(it => !it.dead);
+
+    // bombs
+    for (const b of bombs) { b.t -= dt; if (b.t <= 0) { b.dead = true; explode(b.x, b.y); } }
+    bombs = bombs.filter(b => !b.dead);
+    enemies = enemies.filter(e => !e.dead);
+
+    // objects: sliding blocks, burning braziers, stairs
+    for (const o of room.objects) {
+      if (o.type === 'block' && o.anim > 0) o.anim = Math.max(0, o.anim - dt);
+      if (o.type === 'brazier' && o.lit > 0) {
+        if (o.lit !== Infinity) { o.lit -= dt; if (o.lit <= 0) { o.lit = 0; sfx('fizzle'); } }
+        if (Math.random() < dt * 14) parts.push({ x: o.x + 0.5 + rnd(-0.12, 0.12), y: o.y + 0.5 + rnd(-0.12, 0.12), h: 0.55, vx: rnd(-0.1, 0.1), vy: rnd(-0.1, 0.1), vh: rnd(0.8, 1.6), grav: false, life: 0.45, max: 0.45, b: 1 });
+      }
+      if (o.type === 'stairs' && state === 'play' && Math.hypot(player.x - o.x - 0.5, player.y - o.y - 0.5) < 0.35) {
+        state = 'descend'; descT = 0; descDone = false; sfx('stairs');
+      }
+    }
+
+    // puzzles
+    if (!room.solved) {
+      if (room.kind === 'blocks') {
+        const plates = room.objects.filter(o => o.type === 'plate');
+        if (plates.length && plates.every(pl => room.objects.some(b => b.type === 'block' && b.x === pl.x && b.y === pl.y && !(b.anim > 0)))) { room.solved = true; reveal(room); }
+      } else if (room.kind === 'torches') {
+        const bz = room.objects.filter(o => o.type === 'brazier');
+        if (bz.length && bz.every(b => b.lit > 0)) { for (const b of bz) b.lit = Infinity; room.solved = true; reveal(room); }
+      }
+    }
+
+    if (!room.cleared && !enemies.length) {
+      room.cleared = true; room.armed = false;
+      if (room.shut) { room.shut = false; sfx('door'); }
+      if (room.kind === 'trap') reveal(room);
+    }
+    updateParts(dt);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Sound: tiny synth blips
+  // ---------------------------------------------------------------------------
+  let AC = null, master = null, noiseBuf = null, API = null;
+  function audio() {
+    if (!AC) {
+      try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { return null; }
+      master = AC.createGain(); master.connect(AC.destination);
+      noiseBuf = AC.createBuffer(1, AC.sampleRate, AC.sampleRate);
+      const d = noiseBuf.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    }
+    if (AC.state === 'suspended') AC.resume().catch(() => {});
+    master.gain.value = API ? API.p.sound * 0.5 : 0.25;
+    return AC;
+  }
+  ['keydown', 'pointerdown'].forEach(ev => window.addEventListener(ev, () => { if (AC && AC.state === 'suspended') AC.resume().catch(() => {}); }));
+  function tone(type, f0, f1, dur, vol, delay) {
+    const ac = audio(); if (!ac) return;
+    const t0 = ac.currentTime + (delay || 0), o = ac.createOscillator(), g = ac.createGain();
+    o.type = type; o.frequency.setValueAtTime(f0, t0); o.frequency.exponentialRampToValueAtTime(Math.max(20, f1), t0 + dur);
+    g.gain.setValueAtTime(0.0001, t0); g.gain.exponentialRampToValueAtTime(vol, t0 + 0.01); g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    o.connect(g); g.connect(master); o.start(t0); o.stop(t0 + dur + 0.05);
+  }
+  function noise(dur, vol, freq) {
+    const ac = audio(); if (!ac) return;
+    const t0 = ac.currentTime, s = ac.createBufferSource(), f = ac.createBiquadFilter(), g = ac.createGain();
+    s.buffer = noiseBuf; f.type = 'lowpass'; f.frequency.value = freq;
+    g.gain.setValueAtTime(vol, t0); g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    s.connect(f); f.connect(g); g.connect(master); s.start(t0); s.stop(t0 + dur + 0.05);
+  }
+  function sfx(n) {
+    if (!API || API.p.sound <= 0) return;
+    switch (n) {
+      case 'swing': noise(0.09, 0.25, 3000); break;
+      case 'hit': tone('square', 260, 90, 0.1, 0.25); break;
+      case 'kill': noise(0.2, 0.35, 1500); tone('square', 400, 60, 0.18, 0.15); break;
+      case 'hurt': tone('sawtooth', 320, 90, 0.28, 0.3); break;
+      case 'die': tone('sawtooth', 400, 40, 1.2, 0.3); break;
+      case 'pick': tone('sine', 900, 1400, 0.08, 0.25); break;
+      case 'heal': [523, 659, 784].forEach((f, i) => tone('sine', f, f, 0.12, 0.2, i * 0.07)); break;
+      case 'chest': [392, 494, 587, 784].forEach((f, i) => tone('triangle', f, f, 0.18, 0.25, i * 0.09)); break;
+      case 'secret': [659, 622, 523, 415, 440, 659, 831, 1047].forEach((f, i) => tone('triangle', f, f, 0.12, 0.2, i * 0.07)); break;
+      case 'unlock': tone('square', 200, 200, 0.06, 0.2); tone('square', 300, 300, 0.1, 0.2, 0.08); break;
+      case 'door': tone('square', 110, 70, 0.25, 0.25); break;
+      case 'boom': noise(0.6, 0.6, 600); tone('sine', 120, 30, 0.5, 0.4); break;
+      case 'place': tone('triangle', 200, 160, 0.08, 0.2); break;
+      case 'throw': noise(0.15, 0.15, 5000); break;
+      case 'stun': tone('square', 900, 700, 0.08, 0.15); break;
+      case 'tink': tone('square', 1800, 1500, 0.05, 0.15); break;
+      case 'shoot': tone('triangle', 700, 300, 0.12, 0.15); break;
+      case 'charge': tone('sawtooth', 90, 200, 0.4, 0.2); break;
+      case 'thud': noise(0.25, 0.5, 300); break;
+      case 'push': noise(0.2, 0.25, 400); break;
+      case 'nope': tone('square', 150, 140, 0.1, 0.15); break;
+      case 'fire': noise(0.3, 0.25, 1200); break;
+      case 'fizzle': noise(0.25, 0.2, 2500); break;
+      case 'pot': noise(0.15, 0.35, 2500); tone('triangle', 600, 200, 0.1, 0.1); break;
+      case 'menu': tone('sine', 600, 900, 0.08, 0.2); break;
+      case 'blip': tone('sine', 800, 800, 0.04, 0.15); break;
+      case 'equip': tone('sine', 1000, 1300, 0.06, 0.2); break;
+      case 'stairs': [784, 659, 523, 392].forEach((f, i) => tone('triangle', f, f, 0.15, 0.2, i * 0.1)); break;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Drawing
+  // ---------------------------------------------------------------------------
+  let X = null, E = 0, OX = 0, OY = 0, camX = 0, camY = 0, axX = 0, axY = 0, T = 0.4;
+
+  function P(lx, ly, h) { return API.project((lx + OX - camX) * T, -(ly + OY - camY + YOFF) * T, FLOOR_Z - h, E); }
+  function at(lx, ly, h) { const q = P(lx, ly, h); return [q[0], q[1], q[2] * T]; }   // [sx, sy, pixels per tile]
+  function setOrigin(ox, oy) { OX = ox; OY = oy; axX = camX - OX; axY = camY - YOFF - OY; }
+  function poly(pts, fill, stroke, lw) {
+    X.beginPath(); X.moveTo(pts[0][0], pts[0][1]);
+    for (let i = 1; i < pts.length; i++) X.lineTo(pts[i][0], pts[i][1]);
+    X.closePath();
+    if (fill) { X.fillStyle = fill; X.fill(); }
+    if (stroke) { X.strokeStyle = stroke; X.lineWidth = lw || 1; X.stroke(); }
+  }
+  function circ(cx, cy, r, fill, stroke, lw) {
+    X.beginPath(); X.arc(cx, cy, Math.max(0.5, r), 0, Math.PI * 2);
+    if (fill) { X.fillStyle = fill; X.fill(); }
+    if (stroke) { X.strokeStyle = stroke; X.lineWidth = lw || 1; X.stroke(); }
+  }
+  function line(a, b, col, lw) { X.strokeStyle = col; X.lineWidth = lw; X.beginPath(); X.moveTo(a[0], a[1]); X.lineTo(b[0], b[1]); X.stroke(); }
+  function rrect(x, y, w, h, r) { X.beginPath(); X.moveTo(x + r, y); X.arcTo(x + w, y, x + w, y + h, r); X.arcTo(x + w, y + h, x, y + h, r); X.arcTo(x, y + h, x, y, r); X.arcTo(x, y, x + w, y, r); X.closePath(); }
+  const dist = (x, y) => Math.hypot(x - axX, y - axY);
+
+  // A box standing on the floor. mask hides faces (BIT.n etc.) that touch other walls.
+  // face(dir, quad) can decorate a side: quad = [base-a, base-b, top-b, top-a].
+  function drawBox(x0, y0, x1, y1, h, shade, mask, face, top) {
+    const b = [P(x0, y0, 0), P(x1, y0, 0), P(x1, y1, 0), P(x0, y1, 0)];
+    const t = [P(x0, y0, h), P(x1, y0, h), P(x1, y1, h), P(x0, y1, h)];
+    const F = [];
+    if (axY < y0 && !(mask & 1)) F.push(['n', [b[0], b[1], t[1], t[0]], 0.62]);
+    if (axY > y1 && !(mask & 4)) F.push(['s', [b[3], b[2], t[2], t[3]], 0.45]);
+    if (axX < x0 && !(mask & 8)) F.push(['w', [b[0], b[3], t[3], t[0]], 0.55]);
+    if (axX > x1 && !(mask & 2)) F.push(['e', [b[1], b[2], t[2], t[1]], 0.5]);
+    for (const [d, q, k] of F) { const c = gs(shade * k); poly(q, c, c, 1); if (face) face(d, q); }
+    const tc = gs(shade); poly(t, tc, tc, 1);
+    if (top) top(t);
+  }
+  const fq = (q, u, v) => lp(lp(q[0], q[1], u), lp(q[3], q[2], u), v);
+  function bricks(q, col) {
+    X.strokeStyle = col; X.lineWidth = 1; X.beginPath();
+    for (const v of [0.33, 0.66]) { const a = fq(q, 0, v), b = fq(q, 1, v); X.moveTo(a[0], a[1]); X.lineTo(b[0], b[1]); }
+    for (const [u, v0, v1] of [[0.5, 0, 0.33], [0.25, 0.33, 0.66], [0.75, 0.33, 0.66], [0.5, 0.66, 1]]) { const a = fq(q, u, v0), b = fq(q, u, v1); X.moveTo(a[0], a[1]); X.lineTo(b[0], b[1]); }
+    X.stroke();
+  }
+
+  function drawWall(r, tx, ty) {
+    let mask = 0;
+    for (const d of DIRS) {
+      const nx = tx + DIR[d][0], ny = ty + DIR[d][1];
+      if (nx < 0 || ny < 0 || nx >= RW || ny >= RH) { mask |= BIT[d]; continue; }
+      const g = r.grid[ny * RW + nx];
+      if (g === WALL || (g === DOOR && !doorPassable(r, doorDirAt(nx, ny)))) mask |= BIT[d];
+    }
+    drawBox(tx, ty, tx + 1, ty + 1, WALL_H, 0.5, mask, (d, q) => bricks(q, gs(0.17)));
+  }
+
+  function drawDoor(r, d, tx, ty) {
+    const door = r.doors[d], inner = OPP[d];
+    const mask = 15 & ~BIT[inner];
+    const shut = door.open && r.shut;
+    const shade = door.type === 'bomb' && !door.open ? 0.5 : shut ? 0.42 : door.type === 'boss' ? 0.62 : 0.55;
+    drawBox(tx, ty, tx + 1, ty + 1, WALL_H, shade, mask, (fd, q) => {
+      const dark = gs(0.08);
+      if (door.type === 'bomb' && !door.open) {
+        bricks(q, gs(0.17));
+        X.strokeStyle = dark; X.lineWidth = 2.5; X.beginPath();
+        const pts = [[0.5, 0], [0.42, 0.22], [0.6, 0.45], [0.4, 0.7], [0.55, 1]];
+        pts.forEach((p, i) => { const a = fq(q, p[0], p[1]); i ? X.lineTo(a[0], a[1]) : X.moveTo(a[0], a[1]); });
+        let a = fq(q, 0.6, 0.45); X.moveTo(a[0], a[1]); a = fq(q, 0.85, 0.55); X.lineTo(a[0], a[1]);
+        a = fq(q, 0.42, 0.22); X.moveTo(a[0], a[1]); a = fq(q, 0.18, 0.32); X.lineTo(a[0], a[1]);
+        X.stroke();
+      } else if (shut) {
+        for (const u of [0.18, 0.39, 0.61, 0.82]) line(fq(q, u, 0), fq(q, u, 1), gs(0.85), 3);
+        line(fq(q, 0, 0.5), fq(q, 1, 0.5), gs(0.7), 2);
+      } else if (door.type === 'locked') {
+        const c = fq(q, 0.5, 0.55), w = Math.hypot(q[1][0] - q[0][0], q[1][1] - q[0][1]);
+        circ(c[0], c[1], w * 0.22, gs(0.85), gs(1), 1.5);
+        circ(c[0], c[1] - w * 0.04, w * 0.06, dark);
+        poly([[c[0] - w * 0.04, c[1]], [c[0] + w * 0.04, c[1]], [c[0], c[1] + w * 0.13]], dark);
+      } else if (door.type === 'boss') {
+        const c = fq(q, 0.5, 0.55), w = Math.hypot(q[1][0] - q[0][0], q[1][1] - q[0][1]);
+        circ(c[0], c[1], w * 0.3, gs(0.95), gs(1), 1.5);
+        circ(c[0] - w * 0.11, c[1] - w * 0.04, w * 0.07, dark); circ(c[0] + w * 0.11, c[1] - w * 0.04, w * 0.07, dark);
+        poly([[c[0] - w * 0.04, c[1] + w * 0.16], [c[0] + w * 0.04, c[1] + w * 0.16], [c[0], c[1] + w * 0.07]], dark);
+      }
+    });
+  }
+
+  function drawObject(o) {
+    const x = o.x, y = o.y;
+    if (o.type === 'block') {
+      let bx = x, by = y;
+      if (o.anim > 0) { const u = o.anim / 0.22; bx = lerp(x, o.fx, u); by = lerp(y, o.fy, u); }
+      drawBox(bx + 0.05, by + 0.05, bx + 0.95, by + 0.95, 0.55, 0.85, 0, (d, q) => line(fq(q, 0, 0.5), fq(q, 1, 0.5), gs(0.3), 1), t => {
+        const c = lp(t[0], t[2], 0.5);
+        poly([lp(t[0], c, 0.45), lp(t[1], c, 0.45), lp(t[2], c, 0.45), lp(t[3], c, 0.45)], null, gs(0.4), 2);
+        poly([lp(t[0], t[1], 0.5), lp(t[1], t[2], 0.5), lp(t[2], t[3], 0.5), lp(t[3], t[0], 0.5)], null, gs(0.55), 1);
+      });
+    } else if (o.type === 'chest') {
+      if (o.hidden) return;
+      drawBox(x + 0.12, y + 0.2, x + 0.88, y + 0.85, 0.42, 0.75, 0, (d, q) => line(fq(q, 0, 0.6), fq(q, 1, 0.6), gs(0.25), 2), t => {
+        if (o.opened) { poly([lp(t[0], t[2], 0.12), lp(t[1], t[3], 0.12), lp(t[2], t[0], 0.12), lp(t[3], t[1], 0.12)], gs(0.08)); return; }
+        line(lp(t[0], t[3], 0.5), lp(t[1], t[2], 0.5), gs(0.3), 2);
+        const c = lp(t[0], t[2], 0.5); circ(c[0], c[1], Math.hypot(t[1][0] - t[0][0], t[1][1] - t[0][1]) * 0.09, gs(1));
+      });
+    } else if (o.type === 'pot') {
+      const [ax, ay, k] = at(x + 0.5, y + 0.5, 0.18), [bx2, by2, k2] = at(x + 0.5, y + 0.5, 0.36);
+      circ(ax, ay, 0.34 * k, gs(0.45), gs(0.65), 1.5);
+      circ(bx2, by2, 0.24 * k2, gs(0.7), gs(0.85), 1.5);
+      circ(bx2, by2, 0.12 * k2, gs(0.06));
+    } else if (o.type === 'brazier') {
+      drawBox(x + 0.2, y + 0.2, x + 0.8, y + 0.8, 0.38, 0.55, 0, null, t => {
+        const c = lp(t[0], t[2], 0.5), w = Math.hypot(t[1][0] - t[0][0], t[1][1] - t[0][1]);
+        circ(c[0], c[1], w * 0.32, gs(0.1), gs(0.7), 1.5);
+      });
+      if (o.lit > 0) {
+        const fl = 0.8 + 0.2 * Math.sin(time * 23 + x) + 0.1 * Math.sin(time * 37 + y);
+        const [fx2, fy2, k] = at(x + 0.5, y + 0.5, 0.42 + 0.12 * fl);
+        const g = X.createRadialGradient(fx2, fy2, 0, fx2, fy2, 0.45 * k * fl);
+        g.addColorStop(0, 'rgba(255,255,255,1)'); g.addColorStop(0.4, 'rgba(255,255,255,.75)'); g.addColorStop(1, 'rgba(255,255,255,0)');
+        circ(fx2, fy2, 0.45 * k * fl, g);
+        if (o.lit !== Infinity && room.torchTime) {   // time left, as a shrinking ring
+          const [rx, ry, k3] = at(x + 0.5, y + 0.5, 0.39);
+          X.strokeStyle = gs(0.9); X.lineWidth = 2; X.beginPath();
+          X.arc(rx, ry, 0.42 * k3, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * clamp(o.lit / room.torchTime, 0, 1)); X.stroke();
+        }
+      }
+    } else if (o.type === 'sign') {
+      drawBox(x + 0.15, y + 0.3, x + 0.85, y + 0.75, 0.34, 0.68, 0, null, t => {
+        for (const v of [0.3, 0.5, 0.7]) line(lp(lp(t[0], t[3], v), lp(t[1], t[2], v), 0.15), lp(lp(t[0], t[3], v), lp(t[1], t[2], v), 0.85), gs(0.25), 1.5);
+      });
+    }
+  }
+
+  function drawFloorDecal(o) {
+    const x = o.x, y = o.y;
+    if (o.type === 'plate') {
+      const on = room && room.objects.some(b => b.type === 'block' && b.x === x && b.y === y);
+      const q = [P(x + 0.12, y + 0.12, 0.02), P(x + 0.88, y + 0.12, 0.02), P(x + 0.88, y + 0.88, 0.02), P(x + 0.12, y + 0.88, 0.02)];
+      poly(q, gs(on ? 0.7 : 0.28), gs(on ? 1 : 0.6), 2);
+      const c = P(x + 0.5, y + 0.5, 0.02); circ(c[0], c[1], c[2] * T * 0.12, gs(on ? 1 : 0.55));
+    } else if (o.type === 'stairs') {
+      for (let i = 0; i < 6; i++) {
+        const ins = 0.06 + i * 0.07, h = -i * 0.16;
+        const q = [P(x + ins, y + ins, h), P(x + 1 - ins, y + ins, h), P(x + 1 - ins, y + 1 - ins, h), P(x + ins, y + 1 - ins, h)];
+        poly(q, gs(0.5 - i * 0.08), gs(0.9 - i * 0.12), 1.5);
+      }
+    }
+  }
+
+  function shadow(x, y, r) { const [sx, sy, k] = at(x, y, 0); X.fillStyle = 'rgba(0,0,0,.55)'; X.beginPath(); X.ellipse(sx, sy, r * k, r * k * 0.9, 0, 0, Math.PI * 2); X.fill(); }
+
+  function drawPlayer(x, y) {
+    const pl = player;
+    if (pl.inv > 0 && state === 'play' && Math.floor(time * 16) % 2) return;
+    const [fx, fy] = DIR[pl.f], px = -fy, py = fx;
+    const bob = pl.atk <= 0 ? Math.abs(Math.sin(pl.walk * 11)) * 0.05 : 0;
+    const [bx, by, k] = at(x, y, 0.3 + bob);
+    const lw = Math.max(1, k * 0.04);
+    circ(bx, by, 0.3 * k, gs(0.6), gs(0.95), lw);                          // tunic
+    const sh = at(x + px * 0.27 + fx * 0.06, y + py * 0.27 + fy * 0.06, 0.42 + bob);   // shield
+    circ(sh[0], sh[1], 0.14 * sh[2], gs(0.85), gs(0.3), lw);
+    const hd = at(x + fx * 0.05, y + fy * 0.05, 0.52 + bob), tail = at(x - fx * 0.45, y - fy * 0.45, 0.4 + bob);
+    const s1 = at(x + px * 0.15, y + py * 0.15, 0.52 + bob), s2 = at(x - px * 0.15, y - py * 0.15, 0.52 + bob);
+    poly([s1, tail, s2], gs(0.75), gs(0.95), lw);                          // cap
+    circ(hd[0], hd[1], 0.19 * hd[2], gs(0.95));                              // head
+    const e1 = at(x + fx * 0.17 + px * 0.08, y + fy * 0.17 + py * 0.08, 0.6), e2 = at(x + fx * 0.17 - px * 0.08, y + fy * 0.17 - py * 0.08, 0.6);
+    if (fy >= 0 || fx) { circ(e1[0], e1[1], 0.035 * k, gs(0.1)); circ(e2[0], e2[1], 0.035 * k, gs(0.1)); }
+    if (pl.atk > 0 && state !== 'dying') {
+      const [x0, y0, x1, y1] = swordSeg(), ox = x - player.x, oy = y - player.y;
+      const a = at(x0 + ox - px * 0.22, y0 + oy - py * 0.22, 0.45), b = at(x1 + ox - px * 0.22, y1 + oy - py * 0.22, 0.45);
+      line(a, b, gs(1), Math.max(2, 0.1 * k));
+      const g1 = at(x0 + ox - px * 0.36, y0 + oy - py * 0.36, 0.45), g2 = at(x0 + ox - px * 0.08, y0 + oy - py * 0.08, 0.45);
+      line(g1, g2, gs(0.8), Math.max(2, 0.08 * k));
+    }
+    if (state === 'msg' && msgs[0] && msgs[0].item) {        // hold the new item up
+      const ic = at(x, y, 1.15);
+      drawIcon(msgs[0].item, ic[0], ic[1], 0.32 * ic[2]);
+    }
+  }
+
+  function drawEnemy(e) {
+    const hi = e.inv > 0 && Math.floor(time * 30) % 2;
+    const C = v => gs(hi ? 1 : v);
+    if (e.type === 'slime') {
+      const hh = e.mode === 'hop' ? 0.12 + Math.sin(Math.PI * (1 - e.hop)) * 0.35 : 0.12;
+      const [sx, sy, k] = at(e.x, e.y, hh), w = 1 + 0.08 * Math.sin(e.phase * 8);
+      X.fillStyle = C(0.75); X.strokeStyle = C(1); X.lineWidth = 1.5;
+      X.beginPath(); X.ellipse(sx, sy, 0.34 * k * w, 0.3 * k / w, 0, 0, Math.PI * 2); X.fill(); X.stroke();
+      const a = Math.atan2(player.y - e.y, player.x - e.x), ex = Math.cos(a) * 0.12, ey = Math.sin(a) * 0.12;
+      const pa = at(e.x + ex - ey * 0.8, e.y + ey + ex * 0.8, hh + 0.12), pb = at(e.x + ex + ey * 0.8, e.y + ey - ex * 0.8, hh + 0.12);
+      circ(pa[0], pa[1], 0.06 * k, gs(0.08)); circ(pb[0], pb[1], 0.06 * k, gs(0.08));
+    } else if (e.type === 'bat') {
+      const hh = e.h + 0.06 * Math.sin(e.phase * 3), fl = Math.sin(e.phase * 18);
+      const [sx, sy, k] = at(e.x, e.y, hh);
+      const w = 0.42 + fl * 0.12, d = 0.1 + fl * 0.08;
+      X.fillStyle = C(0.7); X.strokeStyle = C(0.95); X.lineWidth = 1.5;
+      for (const s of [-1, 1]) {
+        X.beginPath(); X.moveTo(sx, sy - 0.08 * k); X.lineTo(sx + s * w * k, sy - d * k); X.lineTo(sx + s * w * 0.7 * k, sy + 0.05 * k);
+        X.lineTo(sx + s * w * 0.45 * k, sy - 0.02 * k); X.lineTo(sx + s * w * 0.3 * k, sy + 0.1 * k); X.lineTo(sx, sy + 0.06 * k); X.closePath(); X.fill(); X.stroke();
+      }
+      circ(sx, sy, 0.13 * k, C(0.9));
+      circ(sx - 0.05 * k, sy - 0.02 * k, 0.03 * k, gs(0.05)); circ(sx + 0.05 * k, sy - 0.02 * k, 0.03 * k, gs(0.05));
+    } else if (e.type === 'eye') {
+      const [sx, sy, k] = at(e.x, e.y, e.h);
+      circ(sx, sy, 0.36 * k, C(0.85), C(1), 2);
+      const a = Math.atan2(player.y - e.y, player.x - e.x), glow = e.fire < 0.45;
+      const [ix, iy] = at(e.x + Math.cos(a) * 0.14, e.y + Math.sin(a) * 0.14, e.h + 0.05);
+      circ(ix, iy, 0.17 * k, glow ? gs(1) : gs(0.25), gs(0.1), 2);
+      circ(ix, iy, 0.07 * k, glow ? gs(0.4) : gs(0.03));
+    } else if (e.type === 'knight') {
+      const [fx, fy] = DIR[e.dir];
+      const corners = [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([a, b]) => at(e.x + a * 0.3, e.y + b * 0.3, e.h));
+      poly(corners, C(e.mode === 'wind' ? 1 : 0.6), C(0.95), 2);
+      const sp0 = at(e.x + fx * 0.2 + fy * 0.25, e.y + fy * 0.2 - fx * 0.25, e.h + 0.08), sp1 = at(e.x + fx * 0.75 + fy * 0.25, e.y + fy * 0.75 - fx * 0.25, e.h + 0.08);
+      line(sp0, sp1, C(1), Math.max(2, sp0[2] * 0.07));
+      const [hx, hy, k] = at(e.x, e.y, e.h + 0.15);
+      circ(hx, hy, 0.2 * k, C(0.85), C(0.3), 1.5);
+      const v0 = at(e.x + fx * 0.1 - fy * 0.12, e.y + fy * 0.1 + fx * 0.12, e.h + 0.2), v1 = at(e.x + fx * 0.1 + fy * 0.12, e.y + fy * 0.1 - fx * 0.12, e.h + 0.2);
+      line(v0, v1, gs(0.08), Math.max(2, k * 0.05));
+    } else if (e.type === 'boss') {
+      const wob = e.mode === 'wind' ? 0.06 * Math.sin(time * 60) : 0;
+      const [sx, sy, k] = at(e.x + wob, e.y, e.h);
+      const n = 14, pts = [];
+      for (let i = 0; i < n * 2; i++) { const a = i / (n * 2) * Math.PI * 2 + e.phase * 0.6, rr = (i % 2 ? 0.78 : 1.0) * 0.95; pts.push([sx + Math.cos(a) * rr * k, sy + Math.sin(a) * rr * k]); }
+      poly(pts, C(0.45), C(0.95), 2);
+      circ(sx, sy, 0.62 * k, C(0.62), C(0.9), 2);
+      const a = Math.atan2(player.y - e.y, player.x - e.x);
+      const [ix, iy, k2] = at(e.x + wob + Math.cos(a) * 0.2, e.y + Math.sin(a) * 0.2, e.h + 0.12);
+      circ(ix, iy, 0.36 * k2, gs(e.mode === 'wind' ? 1 : 0.92), gs(0.2), 2);
+      circ(ix, iy, 0.15 * k2, gs(0.04));
+    }
+    if (e.stun > 0) {
+      for (let i = 0; i < 3; i++) {
+        const a = time * 6 + i * 2.09, s = at(e.x + Math.cos(a) * 0.3, e.y + Math.sin(a) * 0.3, e.h + 0.35);
+        circ(s[0], s[1], 0.05 * s[2], gs(1));
+      }
+    }
+  }
+
+  function heartPath(cx, cy, s) {
+    X.beginPath(); X.moveTo(cx, cy + s * 0.9);
+    X.bezierCurveTo(cx - s * 1.35, cy - s * 0.05, cx - s * 0.65, cy - s * 1.15, cx, cy - s * 0.38);
+    X.bezierCurveTo(cx + s * 0.65, cy - s * 1.15, cx + s * 1.35, cy - s * 0.05, cx, cy + s * 0.9);
+    X.closePath();
+  }
+  function drawHeart(cx, cy, s, frac) {
+    heartPath(cx, cy, s); X.fillStyle = gs(0.15); X.fill();
+    if (frac > 0) { X.save(); heartPath(cx, cy, s); X.clip(); X.fillStyle = gs(0.95); X.fillRect(cx - s * 1.5, cy - s * 1.3, frac >= 1 ? s * 3 : s * 1.5, s * 2.6); X.restore(); }
+    heartPath(cx, cy, s); X.strokeStyle = gs(0.95); X.lineWidth = Math.max(1, s * 0.12); X.stroke();
+  }
+  // Item pictures, centred on (cx, cy), about 2s across.
+  function drawIcon(type, cx, cy, s) {
+    const W = gs(0.95), D = gs(0.1), lw = Math.max(1.5, s * 0.16);
+    X.lineCap = 'round'; X.lineJoin = 'round';
+    switch (type) {
+      case 'key': case 'bosskey': {
+        const b = type === 'bosskey' ? 1.15 : 1;
+        circ(cx - s * 0.5 * b, cy, s * 0.35 * b, null, W, lw * b);
+        line([cx - s * 0.15 * b, cy], [cx + s * 0.85 * b, cy], W, lw * b);
+        line([cx + s * 0.6 * b, cy], [cx + s * 0.6 * b, cy + s * 0.35 * b], W, lw * b);
+        line([cx + s * 0.85 * b, cy], [cx + s * 0.85 * b, cy + s * 0.3 * b], W, lw * b);
+        if (type === 'bosskey') circ(cx - s * 0.58, cy, s * 0.13, W);
+        break;
+      }
+      case 'map':
+        poly([[cx - s * 0.8, cy - s * 0.6], [cx + s * 0.8, cy - s * 0.6], [cx + s * 0.8, cy + s * 0.6], [cx - s * 0.8, cy + s * 0.6]], gs(0.75), W, lw * 0.7);
+        line([cx - s * 0.27, cy - s * 0.6], [cx - s * 0.27, cy + s * 0.6], D, lw * 0.5);
+        line([cx + s * 0.27, cy - s * 0.6], [cx + s * 0.27, cy + s * 0.6], D, lw * 0.5);
+        line([cx - s * 0.6, cy + s * 0.25], [cx, cy - s * 0.2], D, lw * 0.6); line([cx, cy - s * 0.2], [cx + s * 0.55, cy + s * 0.1], D, lw * 0.6);
+        break;
+      case 'boom': {
+        const a = type === 'boom' && boom ? time * 20 : 0;
+        X.save(); X.translate(cx, cy); X.rotate(a);
+        poly([[-s * 0.85, s * 0.45], [0, -s * 0.55], [s * 0.85, s * 0.45], [s * 0.55, s * 0.6], [0, -s * 0.1], [-s * 0.55, s * 0.6]], W, gs(0.5), lw * 0.4);
+        X.restore();
+        break;
+      }
+      case 'potion':
+        circ(cx, cy + s * 0.25, s * 0.55, gs(0.85), W, lw * 0.6);
+        poly([[cx - s * 0.2, cy - s * 0.3], [cx + s * 0.2, cy - s * 0.3], [cx + s * 0.2, cy - s * 0.8], [cx - s * 0.2, cy - s * 0.8]], gs(0.6), W, lw * 0.6);
+        circ(cx - s * 0.18, cy + s * 0.1, s * 0.12, W);
+        break;
+      case 'heart': drawHeart(cx, cy, s * 0.8, 1); break;
+      case 'heartc': drawHeart(cx, cy, s * 0.95, 1); heartPath(cx, cy, s * 0.55); X.strokeStyle = D; X.lineWidth = lw * 0.6; X.stroke(); break;
+      case 'bomb': case 'bombs':
+        circ(cx, cy + s * 0.15, s * 0.6, gs(0.35), W, lw * 0.6);
+        line([cx + s * 0.3, cy - s * 0.3], [cx + s * 0.6, cy - s * 0.75], W, lw * 0.7);
+        circ(cx - s * 0.2, cy - s * 0.05, s * 0.13, gs(0.8));
+        break;
+      case 'gem': case 'gem5': case 'gems': {
+        const b = type === 'gem' ? 0.8 : 1;
+        poly([[cx, cy - s * b], [cx + s * 0.6 * b, cy], [cx, cy + s * b], [cx - s * 0.6 * b, cy]], gs(0.8), W, lw * 0.6);
+        line([cx - s * 0.6 * b, cy], [cx + s * 0.6 * b, cy], gs(0.45), lw * 0.4);
+        break;
+      }
+    }
+    X.lineCap = 'butt';
+  }
+
+  // Everything in one room, far-from-centre first so nearer things overlap correctly.
+  function drawRoom(r, live) {
+    setOrigin(r.x * RW, r.y * RH);
+    const fb = 0.08 + 0.2 * API.p.floor;
+    poly([P(1, 1, 0), P(RW - 1, 1, 0), P(RW - 1, RH - 1, 0), P(1, RH - 1, 0)], gs(fb));
+    for (const d of DIRS) if (r.doors[d]) { const [tx, ty] = DOOR_T[d]; poly([P(tx, ty, 0), P(tx + 1, ty, 0), P(tx + 1, ty + 1, 0), P(tx, ty + 1, 0)], gs(fb)); }
+    X.strokeStyle = gs(fb * 0.55); X.lineWidth = 1; X.beginPath();
+    for (let x = 2; x < RW - 1; x++) { const a = P(x, 1, 0), b = P(x, RH - 1, 0); X.moveTo(a[0], a[1]); X.lineTo(b[0], b[1]); }
+    for (let y = 2; y < RH - 1; y++) { const a = P(1, y, 0), b = P(RW - 1, y, 0); X.moveTo(a[0], a[1]); X.lineTo(b[0], b[1]); }
+    X.stroke();
+    for (const o of r.objects) if (o.type === 'plate' || o.type === 'stairs') drawFloorDecal(o);
+
+    if (live) {
+      for (const e of enemies) shadow(e.x, e.y, e.r * (e.fly ? 0.6 : 0.95));
+      for (const it of pickups) shadow(it.x, it.y, 0.18);
+      for (const b of bombs) shadow(b.x, b.y, 0.25);
+      if (boom) shadow(boom.x, boom.y, 0.2);
+      if (state !== 'title' && state !== 'over') shadow(player.x, player.y, 0.3);
+    }
+
+    const items = [];
+    for (let ty = 0; ty < RH; ty++) for (let tx = 0; tx < RW; tx++) {
+      const g = r.grid[ty * RW + tx];
+      if (g === WALL) items.push({ k: dist(tx + 0.5, ty + 0.5), f: () => drawWall(r, tx, ty) });
+      else if (g === PILLAR) items.push({ k: dist(tx + 0.5, ty + 0.5), f: () => drawBox(tx + 0.06, ty + 0.06, tx + 0.94, ty + 0.94, PILLAR_H, 0.58, 0, (d, q) => bricks(q, gs(0.2)), t => poly([lp(t[0], t[2], 0.15), lp(t[1], t[3], 0.15), lp(t[2], t[0], 0.15), lp(t[3], t[1], 0.15)], null, gs(0.4), 1.5)) });
+      else if (g === DOOR) { const d = doorDirAt(tx, ty); if (!doorPassable(r, d)) items.push({ k: dist(tx + 0.5, ty + 0.5), f: () => drawDoor(r, d, tx, ty) }); }
+    }
+    for (const o of r.objects) if (o.type !== 'plate' && o.type !== 'stairs') items.push({ k: dist(o.x + 0.5, o.y + 0.5), f: () => drawObject(o) });
+    if (live) {
+      for (const e of enemies) items.push({ k: dist(e.x, e.y) - (e.fly ? 3 : 0), f: () => drawEnemy(e) });
+      for (const it of pickups) items.push({ k: dist(it.x, it.y), f: () => {
+        if (it.life - it.t < 2 && Math.floor(time * 10) % 2) return;
+        const [sx, sy, k] = at(it.x, it.y, 0.35 + 0.08 * Math.sin(it.t * 4));
+        drawIcon(it.type, sx, sy, (it.type === 'heartc' ? 0.34 : 0.22) * k);
+      } });
+      for (const b of bombs) items.push({ k: dist(b.x, b.y), f: () => {
+        const [sx, sy, k] = at(b.x, b.y, 0.25), pulse = b.t < 0.6 && Math.floor(time * 16) % 2;
+        circ(sx, sy, 0.25 * k * (1 + (1.6 - b.t) * 0.06), gs(pulse ? 0.95 : 0.3), gs(0.95), 2);
+        const f = at(b.x + 0.15, b.y - 0.2, 0.5); circ(f[0], f[1], 0.07 * k * (0.7 + Math.random() * 0.6), gs(1));
+      } });
+      if (boom) items.push({ k: dist(boom.x, boom.y) - 1, f: () => {
+        const [sx, sy, k] = at(boom.x, boom.y, 0.5);
+        X.save(); X.translate(sx, sy); X.rotate(boom.t * 22); const s = 0.25 * k;
+        poly([[-s * 0.85, s * 0.45], [0, -s * 0.55], [s * 0.85, s * 0.45], [s * 0.55, s * 0.6], [0, -s * 0.1], [-s * 0.55, s * 0.6]], gs(0.95), gs(0.5), 1);
+        X.restore();
+      } });
+      for (const s of shots) items.push({ k: dist(s.x, s.y) - 1, f: () => {
+        const [sx, sy, k] = at(s.x, s.y, 0.45);
+        circ(sx, sy, 0.24 * k, 'rgba(255,255,255,.25)'); circ(sx, sy, 0.13 * k, gs(1));
+      } });
+      for (const p of parts) items.push({ k: dist(p.x, p.y) - 2, f: () => {
+        const [sx, sy, k] = at(p.x, p.y, p.h), g = p.b * (p.life / p.max);
+        if (g < 0.03) return;
+        const s = clamp(k * 0.05, 1, 6); X.fillStyle = gs(g); X.fillRect(sx - s, sy - s, s * 2, s * 2);
+      } });
+      for (const b of blasts) items.push({ k: -5, f: () => {
+        const u = b.t / 0.5, [sx, sy, k] = at(b.x, b.y, 0.35 + u * 0.4);
+        circ(sx, sy, (0.4 + u * 1.4) * k, `rgba(255,255,255,${(1 - u) * 0.5})`, gs(1 - u), Math.max(1, 6 * (1 - u)));
+      } });
+      if (state !== 'title' && state !== 'over') items.push({ k: dist(player.x, player.y) - 0.01, f: () => drawPlayer(player.x, player.y) });
+    }
+    items.sort((a, b) => b.k - a.k);
+    for (const it of items) it.f();
+  }
+
+  function text(s, px, py, size, g, align, pop, weight) {
+    X.font = `${weight || 700} ${size}px ${weight && weight < 700 ? 'Inter' : '"Inter Tight", Inter'}, system-ui, sans-serif`;
+    X.textAlign = align || 'center'; X.textBaseline = 'middle';
+    X.fillStyle = gs(g);
+    X.fillText(s, px + (pop || 0), py);
+  }
+  function wrap(str, maxW) {
+    const out = [];
+    for (const para of str.split('\n')) {
+      let ln = '';
+      for (const w of para.split(' ')) {
+        const t = ln ? ln + ' ' + w : w;
+        if (X.measureText(t).width > maxW && ln) { out.push(ln); ln = w; } else ln = t;
+      }
+      out.push(ln);
+    }
+    return out;
+  }
+
+  function hudBottom() { return API.project(0, -(0 - 5.5 + YOFF) * T, FLOOR_Z - WALL_H, 0)[1]; }
+
+  function drawHUD() {
+    const W = API.w, H = API.h, band = Math.max(30, hudBottom()), cy = band * 0.5;
+    const fs = clamp(band * 0.4, 12, 28), pop = -E * 2, m = Math.max(10, W * 0.02);
+    // hearts
+    const hs = fs * 0.42, gap = hs * 2.5, perRow = 10;
+    const rows = Math.ceil(player.maxHp / 2 / perRow);
+    for (let i = 0; i < player.maxHp / 2; i++) {
+      const row = Math.floor(i / perRow), col = i % perRow;
+      const frac = clamp((player.hp - i * 2) / 2, 0, 1);
+      drawHeart(m + hs * 1.3 + col * gap + pop, cy + (row - (rows - 1) / 2) * hs * 2.3, hs, frac);
+    }
+    // B item box
+    let x = m + Math.min(perRow, player.maxHp / 2) * gap + fs * 1.2;
+    const bw = fs * 2.2, bh = Math.min(band * 0.86, fs * 2.2);
+    rrect(x + pop, cy - bh / 2, bw, bh, 6); X.strokeStyle = gs(0.8); X.lineWidth = 2; X.stroke();
+    text('B', x + pop + fs * 0.35, cy - bh / 2 + fs * 0.35, fs * 0.55, 0.8);
+    drawIcon(player.equip === 'boom' && player.hasBoom ? 'boom' : 'bomb', x + bw / 2 + pop, cy + fs * 0.08, fs * 0.5);
+    if (player.equip === 'bomb') text(String(player.bombs), x + bw - fs * 0.25 + pop, cy + bh / 2 - fs * 0.35, fs * 0.6, 1, 'right');
+    // right side counters
+    let rx = W - m;
+    const counter = (icon, val) => {
+      text(val, rx + pop, cy, fs * 0.9, 0.95, 'right');
+      X.font = `700 ${fs * 0.9}px "Inter Tight", Inter, system-ui, sans-serif`;
+      rx -= X.measureText(val).width + fs * 0.75;
+      drawIcon(icon, rx + pop, cy, fs * 0.45);
+      rx -= fs * 1.4;
+    };
+    counter('gem', String(player.gems));
+    counter('bomb', String(player.bombs));
+    counter('key', String(player.keys));
+    if (player.bossKey) { drawIcon('bosskey', rx + pop, cy, fs * 0.5); rx -= fs * 1.6; }
+    // middle: boss bar or floor label
+    const boss = enemies.find(e => e.type === 'boss');
+    const mid = (x + bw + rx) / 2;
+    if (boss && state !== 'scroll') {
+      const w = Math.min(W * 0.25, rx - x - bw - fs * 2), h = fs * 0.5;
+      X.fillStyle = gs(0.15); X.fillRect(mid - w / 2 + pop, cy - h / 2, w, h);
+      X.fillStyle = gs(0.95); X.fillRect(mid - w / 2 + pop, cy - h / 2, w * boss.hp / boss.maxHp, h);
+      X.strokeStyle = gs(0.95); X.lineWidth = 1.5; X.strokeRect(mid - w / 2 + pop, cy - h / 2, w, h);
+    } else text('FLOOR ' + floorN, mid, cy, fs * 0.85, 0.7, 'center', pop);
+  }
+
+  function drawMenu() {
+    const W = API.w, H = API.h, pop = -E * 3;
+    X.fillStyle = 'rgba(0,0,0,.82)'; X.fillRect(0, 0, W, H);
+    const pw = Math.min(W * 0.9, 980), ph = Math.min(H * 0.82, 600), px = (W - pw) / 2, py = (H - ph) / 2;
+    rrect(px, py, pw, ph, 14); X.fillStyle = gs(0.05); X.fill(); X.strokeStyle = gs(0.45); X.lineWidth = 2; X.stroke();
+    const fs = clamp(ph * 0.045, 13, 26);
+    // map
+    const mw = pw * 0.52, mh = ph - fs * 5;
+    text('MAP', px + mw / 2, py + fs * 1.4, fs * 1.2, 1, 'center', pop);
+    const known = r => r.visited || (player.hasMap && !r.secret);
+    // fit the map to the rooms you know about
+    let bx0 = GW, by0 = GH, bx1 = 0, by1 = 0;
+    for (const r of dun.rooms.values()) if (known(r)) { bx0 = Math.min(bx0, r.x); by0 = Math.min(by0, r.y); bx1 = Math.max(bx1, r.x + 1); by1 = Math.max(by1, r.y + 1); }
+    const gw = Math.max(4, bx1 - bx0), gh = Math.max(4, by1 - by0);
+    const cs = Math.min(mw * 0.86 / gw, mh / gh);
+    const mx0 = px + (mw - cs * gw) / 2 - (bx0 - (gw - (bx1 - bx0)) / 2) * cs, my0 = py + fs * 2.8 + (mh - cs * gh) / 2 - (by0 - (gh - (by1 - by0)) / 2) * cs;
+    for (const r of dun.rooms.values()) {
+      if (!known(r)) continue;
+      const x = mx0 + r.x * cs, y = my0 + r.y * cs;
+      for (const d of ['e', 's']) {
+        const door = r.doors[d]; if (!door || (door.type === 'bomb' && !door.open)) continue;
+        const col = door.type === 'open' || door.open ? gs(0.6) : gs(1);
+        if (d === 'e') { X.fillStyle = col; X.fillRect(x + cs * 0.8, y + cs * 0.42, cs * 0.4, cs * 0.16); }
+        else { X.fillStyle = col; X.fillRect(x + cs * 0.42, y + cs * 0.8, cs * 0.16, cs * 0.4); }
+      }
+    }
+    for (const r of dun.rooms.values()) {
+      if (!known(r)) continue;
+      const x = mx0 + r.x * cs + cs * 0.12, y = my0 + r.y * cs + cs * 0.12, s = cs * 0.76;
+      const cur = r === room;
+      rrect(x, y, s, s, 4);
+      X.fillStyle = gs(cur ? (Math.floor(time * 3) % 2 ? 1 : 0.75) : r.visited ? 0.42 : 0.12); X.fill();
+      X.strokeStyle = gs(0.8); X.lineWidth = 1.5; X.stroke();
+      if (r.kind === 'boss' && (player.hasMap || r.visited)) { circ(x + s / 2, y + s / 2, s * 0.22, gs(cur ? 0.1 : 1)); circ(x + s * 0.42, y + s * 0.47, s * 0.05, gs(0.1)); circ(x + s * 0.58, y + s * 0.47, s * 0.05, gs(0.1)); }
+      if (player.hasMap && r.objects.some(o => o.type === 'chest' && !o.opened) && !cur) circ(x + s * 0.78, y + s * 0.22, s * 0.08, gs(1));
+    }
+    if (!player.hasMap) text('Find the map to see every room', px + mw / 2, py + ph - fs * 1.3, fs * 0.7, 0.55, 'center', 0, 400);
+    // items
+    const ix = px + mw + fs, iw = pw - mw - fs * 2;
+    text('ITEMS', ix + iw / 2, py + fs * 1.4, fs * 1.2, 1, 'center', pop);
+    const items = menuItems(), rh = fs * 2.4;
+    items.forEach((it, i) => {
+      const y = py + fs * 3.2 + i * rh;
+      if (i === menuIdx) { rrect(ix, y - rh * 0.42, iw, rh * 0.84, 8); X.fillStyle = gs(0.2); X.fill(); X.strokeStyle = gs(1); X.lineWidth = 2; X.stroke(); }
+      drawIcon(it.id === 'potion' ? 'potion' : it.id, ix + fs * 1.3, y, fs * 0.6);
+      const dim = it.n === 0 ? 0.45 : 0.95;
+      text(it.name + (it.n != null ? '  ×' + it.n : ''), ix + fs * 2.6, y, fs, dim, 'left');
+      if (player.equip === it.id) text('ON B', ix + iw - fs * 0.6, y, fs * 0.7, 1, 'right');
+    });
+    let sy = py + fs * 3.2 + items.length * rh + fs * 0.5;
+    const stat = (label, val) => { text(label, ix + fs * 0.4, sy, fs * 0.8, 0.6, 'left', 0, 600); text(val, ix + iw - fs * 0.4, sy, fs * 0.8, 0.95, 'right'); sy += fs * 1.4; };
+    stat('Floor', String(floorN));
+    stat('Small keys', String(player.keys));
+    stat('Boss key', player.bossKey ? 'Yes' : '—');
+    stat('Map', player.hasMap ? 'Yes' : '—');
+    stat('Gems', String(player.gems));
+    const it = items[menuIdx];
+    const hint = it && it.id === 'potion' ? 'A drink   ·   B close' : 'A put on B   ·   B close';
+    text('Up / Down choose   ·   ' + hint, W / 2, py + ph - fs * 0.0 + fs * 1.1 > H ? py + ph - fs * 0.6 : py + ph + fs * 1.1, fs * 0.75, 0.75, 'center', 0, 600);
+  }
+
+  function drawMessage() {
+    const W = API.w, H = API.h, m = msgs[0]; if (!m) return;
+    const fs = clamp(H * 0.03, 14, 24), bw = Math.min(W * 0.84, 900);
+    X.font = `600 ${fs}px Inter, system-ui, sans-serif`;
+    const lines = wrap(m.text, bw - fs * 2.4);
+    const bh = lines.length * fs * 1.45 + fs * 2, bx = (W - bw) / 2, by = H - bh - Math.max(16, H * 0.06);
+    rrect(bx, by, bw, bh, 12); X.fillStyle = 'rgba(0,0,0,.88)'; X.fill(); X.strokeStyle = gs(0.9); X.lineWidth = 2; X.stroke();
+    lines.forEach((ln, i) => text(ln, bx + fs * 1.2, by + fs * 1.2 + i * fs * 1.45, fs, i === 0 && m.item ? 1 : 0.92, 'left', -E * 2, i === 0 && m.item ? 700 : 600));
+    if (msgT > 0.3 && Math.floor(time * 3) % 2) poly([[bx + bw - fs * 1.4, by + bh - fs * 1.1], [bx + bw - fs * 0.8, by + bh - fs * 1.1], [bx + bw - fs * 1.1, by + bh - fs * 0.6]], gs(1));
+  }
+
+  function draw(x, eye, api) {
+    X = x; E = eye; API = api;
+    const zt = FLOOR_Z - WALL_H, vh = zt / Demo.FL, vw = vh * api.w / api.h;
+    T = Math.min(vh / 12.4, vw / 15.3);
+    if (!dun) return;
+    const sh = shake > 0 ? shake * 0.5 : 0;
+    // camera: centre of the current room, sliding between rooms on a transition
+    let cr = room;
+    if (state === 'scroll') {
+      const u = scroll.t / scroll.dur, s = u * u * (3 - 2 * u);
+      camX = lerp(scroll.from.x * RW, scroll.to.x * RW, s) + RW / 2;
+      camY = lerp(scroll.from.y * RH, scroll.to.y * RH, s) + RH / 2;
+      drawRoom(scroll.from, false); drawRoom(scroll.to, false);
+      setOrigin(0, 0);
+      const px = lerp(scroll.p0[0], scroll.p1[0], u), py = lerp(scroll.p0[1], scroll.p1[1], u);
+      player.walk += 0.016;
+      drawPlayer(px, py);
+    } else {
+      camX = cr.x * RW + RW / 2 + rnd(-sh, sh); camY = cr.y * RH + RH / 2 + rnd(-sh, sh);
+      drawRoom(cr, true);
+    }
+    if (flash > 0) { x.fillStyle = `rgba(255,255,255,${flash * 0.3})`; x.fillRect(0, 0, api.w, api.h); }
+
+    const W = api.w, H = api.h, big = Math.min(W * 0.085, H * 0.11), small = clamp(H * 0.03, 15, 26);
+    if (state === 'title') {
+      x.fillStyle = 'rgba(0,0,0,.6)'; x.fillRect(0, 0, W, H);
+      text('DUNGEON CRAWL', W / 2, H * 0.3, big, 1, 'center', -eye * Math.max(4, H * 0.008));
+      text('A new dungeon on every floor', W / 2, H * 0.3 + big * 0.85, small, 0.75);
+      text(input.pads && input.pads.length ? 'Press START or A' : 'Press Enter or Z   ·   press a pad button to wake your gamepad', W / 2, H * 0.55, small * 1.1, Math.floor(time * 2) % 2 ? 1 : 0.55);
+      const lines = ['D-pad / arrows: move      A / Z: sword', 'B / X: open, read, push, light, or use your item', 'Hold B: map and items      Start / Enter: menu      Select / H: settings'];
+      lines.forEach((l, i) => text(l, W / 2, H * 0.66 + i * small * 1.5, small * 0.8, 0.6, 'center', 0, 600));
+      if (best) text('Deepest floor reached: ' + best, W / 2, H - small * 1.6, small * 0.8, 0.5, 'center', 0, 600);
+      return;
+    }
+    drawHUD();
+    if (banner) {
+      const a = clamp(banner.t / 0.5, 0, 1);
+      text(banner.text, W / 2, H * 0.38, big * 0.7, a, 'center', -eye * Math.max(5, H * 0.01));
+      if (banner.sub) text(banner.sub, W / 2, H * 0.38 + big * 0.62, small, a * 0.8, 'center', -eye * 2, 600);
+    }
+    if (state === 'menu') drawMenu();
+    else if (state === 'msg') drawMessage();
+    else if (state === 'over') {
+      x.fillStyle = 'rgba(0,0,0,.7)'; x.fillRect(0, 0, W, H);
+      text('YOU FELL', W / 2, H * 0.36, big, 1, 'center', -eye * Math.max(4, H * 0.008));
+      text('Floor ' + floorN + '   ·   ' + player.gems + ' gems   ·   Deepest ' + best, W / 2, H * 0.36 + big * 0.85, small, 0.8);
+      text('A: try floor ' + floorN + ' again (new layout)', W / 2, H * 0.6, small * 1.05, Math.floor(time * 2) % 2 ? 1 : 0.6);
+      text('Start: new game from floor 1', W / 2, H * 0.6 + small * 1.8, small * 0.9, 0.65);
+    } else if (state === 'descend') {
+      const a = descT < 0.8 ? descT / 0.8 : 1 - (descT - 0.8) / 0.8;
+      x.fillStyle = `rgba(0,0,0,${clamp(a, 0, 1)})`; x.fillRect(0, 0, W, H);
+    }
+  }
+
+  // title screen backdrop
+  player = newPlayer();
+  dun = genDungeon(1, false); room = dun.start; enterRoom(room); room.visited = false;
+
+  Demo.run({
+    key: 'dungeon',
+    static: true,
+    defaults: { conv: 6, depth: 0.05 },
+    controls: [
+      { id: 'floor', label: 'Floor brightness', min: 0, max: 1, step: 0.05, value: 0.5, fmt: v => Math.round(v * 100) + '%' },
+      { id: 'sound', label: 'Sound', min: 0, max: 1, step: 0.05, value: 0.6, fmt: v => Math.round(v * 100) + '%' },
+    ],
+    init(api) { API = api; },
+    update, draw,
+  });
+
+  // for tests
+  window.game = {
+    get state() { return state; }, set state(v) { state = v; },
+    get room() { return room; }, get dun() { return dun; }, get player() { return player; },
+    get enemies() { return enemies; }, get pickups() { return pickups; }, get shots() { return shots; },
+    get floor() { return floorN; },
+    newGame, startFloor, genDungeon, validRoom, explode, openMenu,
+    teleport(rx, ry) { const r = dun.rooms.get(rkey(rx, ry)); if (r) { room = r; clearLive(); player.x = 7.5; player.y = 8.3; enterRoom(r); state = 'play'; } },
+  };
+}
+</script>
+</body>
+</html>
