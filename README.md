@@ -15,6 +15,7 @@ Red/cyan (or red/blue) 3D anaglyph experiments that run straight in the browser.
 - `paint.html` – draw strokes that hang at different depths (scroll / `[` `]` to change depth)
 - `asteroids.html` – game: steer a ship in X/Y down an undulating tunnel (same winding path as `tunnel.html`, "Tunnel bends" slider), shoot or dodge asteroids. Big rocks take two hits and split. Score, lives, levels that speed up, best score saved
 - `dungeon.html` – game: top-down dungeon crawler. Every floor is a new procedural dungeon of rooms: fight slimes, bats, eyes and knights, find small keys and the boss key, push blocks onto plates, light every brazier before they burn out, bomb cracked walls into secret rooms, beat the guardian and take the stairs down. Walls rise out of the screen, bats fly in front of it
+- `runner.html` – game: Void runner. Race a hover craft down an endless road of floating tiles in space. Steer left/right, speed up or brake, jump gaps, hop onto raised blocks, steer round tall walls, hit boost strips and bounce pads. The road is built from random patterns as you go and gets harder (and faster) every sector. Driving into the face of a block or falling off costs a life. Distance score, best saved
 - `gamepad.html` – gamepad setup: shows connected pads, lights up an NES pad drawing, maps Up/Down/Left/Right/A/B/Select/Start one by one, raw button/axis readout, test area, rumble test
 - `js/gamepad.js` – shared gamepad + keyboard input; mappings saved per pad in `localStorage` (`anaglyph.gamepad.v1`). Handles D-pads reported as buttons, as two axes, or as one 8-way hat axis
 - `js/demo.js` + `css/demo.css` – scaffold for 2D demos: draw each eye in greyscale on a canvas, and a WebGL pass tints, balances and ghost-cancels them
@@ -31,6 +32,8 @@ Open `index.html`, or serve the folder (`python3 -m http.server`) so `localStora
 Tunnel keys: `H` hide panel, `Space` pause, `F` full screen.
 
 Asteroid tunnel controls: D-pad / arrows move, A / `Z` / `Space` fire, Start / `Enter` pause, Select / `H` settings panel, `F` full screen.
+
+Void runner controls: D-pad / arrows left-right steer, up-down speed, A / `Z` / `Space` jump, Start / `Enter` pause, Select / `H` settings panel.
 
 Dungeon controls: D-pad / arrows move, A / `Z` sword, B / `X` tap to open, read, push, light or use your item (bombs or boomerang), hold B for the map and items, Start / `Enter` menu, Select / `H` settings panel.
 

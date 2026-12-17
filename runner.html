@@ -1,0 +1,621 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Void runner</title>
+<meta name="claude:search" content="A red/blue 3D anaglyph arcade game: race a hover craft down an endless road of floating tiles in space. Steer left and right, speed up or brake, jump over gaps, land on raised blocks, hit boost strips and bounce pads, and dodge tall walls. The road is generated as you go and gets harder every sector. Plays with a USB NES-style gamepad (D-pad steers and sets speed, A jumps, Start pauses) or the keyboard. Distance score, lives and a saved best.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&family=Inter+Tight:wght@700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="css/demo.css">
+</head>
+<body>
+<canvas class="stage" id="stage"></canvas>
+
+<div class="ui hidden" id="ui">
+  <h1>Void runner</h1>
+  <p>Ride the floating road as far as you can. Jump the gaps, hop up onto raised blocks, steer round the walls. Driving into the side of a block or falling off the road costs a life.</p>
+  <p><b>Gamepad:</b> D-pad left/right steer · up/down speed · A jump · Start pause · Select this panel<br>
+     <b>Keyboard:</b> arrows steer and set speed · Z or Space jump · Enter pause · H this panel</p>
+  <div id="controls"></div>
+  <div class="row">
+    <button class="btn" id="fs" type="button">Full screen</button>
+    <button class="btn" id="hide" type="button">Hide panel</button>
+  </div>
+  <div class="row"><a class="btn" href="gamepad.html">Gamepad setup</a><a class="btn" href="calibration.html">Calibrate</a><a class="btn" href="index.html">All demos</a></div>
+</div>
+<div class="err" id="err"><p>WebGL is not available in this browser, so this game can't run.</p></div>
+
+<script src="js/settings.js"></script>
+<script src="js/gamepad.js"></script>
+<script src="js/demo.js"></script>
+<script>
+{
+  const G = window.GamepadInput;
+
+  // ---- world layout ----
+  // The road is a grid: LANES lanes across (x), rows of length RL along z.
+  // Each cell is empty (a gap) or a box whose top is at TOP[h]: 1 floor, 2 raised, 3 tall.
+  const LANES = 7, MID = 3, LW = 1.25, RL = 2;
+  const TOP = [null, 0, 0.9, 1.8], BASE = -0.45;
+  const GRAV = 22, JUMP_V = 8.2, BOUNCE_V = 11.5;   // a jump peaks ~1.5 high, a bounce ~3
+  const HW = 0.34, HL = 0.5, STEP = 0.18;           // ship half width / half length, step-up tolerance
+  const MIN_SPEED = 5, START_SPEED = 9, LIVES = 3;
+  const VIEW = 34;                                   // rows drawn ahead of the camera
+  const SECTOR_ROWS = 150;
+  const NEAR = 0.35;
+  const BEST_KEY = 'anaglyph.runner.best';
+
+  const rnd = (a, b) => a + Math.random() * (b - a);
+  const ri = (a, b) => a + Math.floor(Math.random() * (b - a + 1));
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  const norm = a => { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+  const LIGHT = norm([0.4, 0.85, -0.45]);
+  const laneX = i => (i - MID) * LW;
+
+  // =====================================================================
+  // Track generation: patterns appended row by row. `pl` is the lane the
+  // guaranteed route runs through; every pattern keeps that lane passable.
+  // =====================================================================
+  let track, genRow, pl, lastPattern;
+
+  const cell = (h, t) => ({ h, t: t || '' });
+  function emptyRow() { return new Array(LANES).fill(null); }
+  function laneRow(lo, hi, h, t) {
+    const c = emptyRow();
+    for (let i = Math.max(0, lo); i <= Math.min(LANES - 1, hi); i++) c[i] = cell(h || 1, t);
+    return c;
+  }
+  function push(c) { track.set(genRow++, { c, pl }); }
+  function runway(n, lo, hi) { for (let i = 0; i < n; i++) push(laneRow(lo, hi, 1)); }
+  function gap(n) { for (let i = 0; i < n; i++) push(emptyRow()); }
+  function around(w) { w = Math.min(LANES, w); const lo = clamp(pl - ri(0, w - 1), 0, LANES - w); return [lo, lo + w - 1]; }
+  // a route that steps one lane sideways every few rows, starting from pl
+  function wander(n, lo, hi) {
+    const out = []; let lane = clamp(pl, lo, hi), hold = ri(2, 3);
+    for (let i = 0; i < n; i++) {
+      if (--hold <= 0) { lane = clamp(lane + (Math.random() < 0.5 ? -1 : 1), lo, hi); hold = ri(3, 4); }
+      out.push(lane);
+    }
+    return out;
+  }
+  // lanes that must stay open on row i: the route's lane a row either side, so a
+  // sideways step has three rows of room
+  function near(route, i) {
+    const s = new Set([pl]);
+    for (let k = i - 1; k <= i + 1; k++) s.add(route[clamp(k, 0, route.length - 1)]);
+    return s;
+  }
+  const diffAt = row => Math.min(1, Math.floor(row / SECTOR_ROWS) * 0.14);
+
+  const PATTERNS = {
+    straight(d) { const [lo, hi] = around(ri(3, 7)); runway(ri(4, 7), lo, hi); },
+    gapjump(d) {
+      let [lo, hi] = around(ri(3, 7)); runway(3, lo, hi);
+      gap(1 + (Math.random() < d ? 1 : 0) + (Math.random() < d * 0.5 ? 1 : 0));
+      [lo, hi] = around(ri(3, 6)); runway(3, lo, hi);
+    },
+    stones(d) {
+      for (let k = ri(3, 5); k > 0; k--) {
+        const w = Math.max(1, ri(2, 3) - (Math.random() < d * 0.6 ? 1 : 0));
+        const [lo, hi] = around(w);
+        runway(Math.random() < 0.6 - d * 0.4 ? 3 : 2, lo, hi);
+        gap(2);
+        pl = clamp(pl + ri(-1, 1), 0, LANES - 1);
+      }
+      const [lo, hi] = around(ri(3, 5)); runway(2, lo, hi);
+    },
+    platform(d) {
+      const [lo, hi] = around(ri(4, 7)); runway(2, lo, hi);
+      const [plo, phi] = around(ri(2, 3)), voidSides = Math.random() < d, n = ri(4, 8);
+      for (let i = 0; i < n; i++) {
+        const c = voidSides ? emptyRow() : laneRow(lo, hi, 1);
+        for (let j = plo; j <= phi; j++) c[j] = cell(2);
+        push(c);
+      }
+      runway(2, lo, hi);
+    },
+    blocks(d) {
+      const [lo, hi] = around(ri(5, 7)); runway(2, lo, hi);
+      const route = wander(ri(8, 12), lo, hi);
+      route.forEach((lane, i) => {
+        pl = lane;
+        const c = laneRow(lo, hi, 1), keep = near(route, i);
+        for (let j = lo; j <= hi; j++) {
+          if (keep.has(j)) continue;
+          if (Math.random() < 0.18 + 0.17 * d) c[j] = cell(Math.random() < 0.7 ? 3 : 2);
+        }
+        push(c);
+      });
+      runway(2, lo, hi);
+    },
+    zigzag(d) {
+      const w = d > 0.4 ? 1 : 2;
+      const route = wander(ri(10, 16), 0, LANES - w);
+      route.forEach((lane, i) => {
+        pl = lane;
+        const keep = near(route, i), lo = Math.min(...keep), hi = Math.max(...keep, lane + w - 1);
+        push(laneRow(lo, hi, 1));
+      });
+      const [lo, hi] = around(ri(3, 5)); runway(2, lo, hi);
+    },
+    stairs(d) {
+      const [lo, hi] = around(ri(3, 5));
+      runway(2, lo, hi);
+      for (let i = 0; i < 3; i++) push(laneRow(lo, hi, 2));
+      for (let i = 0; i < 3; i++) push(laneRow(lo, hi, 3));
+      gap(ri(1, 1 + Math.round(d)));
+      runway(3, lo, hi);
+    },
+    boostgap(d) {
+      const [lo, hi] = around(ri(3, 5));
+      runway(2, lo, hi);
+      for (let i = 0; i < 2; i++) push(laneRow(lo, hi, 1, 'boost'));
+      runway(1, lo, hi);
+      gap(ri(3, 4));
+      runway(3, lo, hi);
+    },
+    bouncewall(d) {
+      const [lo, hi] = around(ri(4, 7));
+      runway(2, lo, hi);
+      push(laneRow(lo, hi, 1, 'bounce'));
+      runway(2, lo, hi);
+      push(laneRow(lo, hi, d < 0.4 ? 2 : 3));
+      runway(4, lo, hi);
+    },
+    split(d) {
+      runway(2, 0, LANES - 1);
+      const a = ri(0, 1), b = ri(5, 6), w = d > 0.5 ? 1 : 2;
+      pl = Math.random() < 0.5 ? a : b;
+      for (let n = ri(6, 10); n > 0; n--) {
+        const c = emptyRow();
+        for (let j = 0; j < w; j++) { c[clamp(a + j, 0, 6)] = cell(1); c[clamp(b - j, 0, 6)] = cell(1); }
+        push(c);
+      }
+      runway(2, a, b);
+    },
+  };
+  // [name, weight, from difficulty]
+  const PICK = [['straight', 2, 0], ['gapjump', 3, 0], ['stones', 2, 0], ['platform', 2, 0], ['blocks', 2, 0],
+                ['zigzag', 2, 0.1], ['stairs', 2, 0], ['boostgap', 2, 0.14], ['bouncewall', 2, 0.14], ['split', 1.5, 0.28]];
+
+  function generate() {
+    const d = diffAt(genRow);
+    const opts = PICK.filter(o => o[2] <= d && o[0] !== lastPattern);
+    let t = Math.random() * opts.reduce((s, o) => s + o[1], 0), pick = opts[0][0];
+    for (const o of opts) { if ((t -= o[1]) <= 0) { pick = o[0]; break; } }
+    lastPattern = pick;
+    PATTERNS[pick](d);
+  }
+
+  function newTrack() {
+    track = new Map(); genRow = 0; pl = MID; lastPattern = 'straight';
+    runway(14, 1, 5);
+  }
+
+  // ---- track queries ----
+  function cellAt(lane, row) {
+    if (lane < 0 || lane >= LANES) return null;
+    const r = track.get(row); return r ? r.c[lane] : null;
+  }
+  function footprint(x, z, fn) {
+    const l0 = Math.floor((x - HW) / LW + MID + 0.5), l1 = Math.floor((x + HW) / LW + MID + 0.5);
+    const r0 = Math.floor((z - HL) / RL), r1 = Math.floor((z + HL) / RL);
+    for (let r = r0; r <= r1; r++) for (let l = l0; l <= l1; l++) { const c = cellAt(l, r); if (c) fn(c, l, r); }
+  }
+  function blocked(x, z, y) { let b = false; footprint(x, z, c => { if (TOP[c.h] > y + STEP) b = true; }); return b; }
+  function support(x, z, y) {
+    let s = null;
+    footprint(x, z, c => { const t = TOP[c.h]; if (t <= y + STEP && (s === null || t > s)) s = t; });
+    return s;
+  }
+
+  // =====================================================================
+  // Game state
+  // =====================================================================
+  let state = 'title';   // title | play | dead | paused | over
+  let ship, lives, score, sector, sectorFlash, deadT, shake, flash, sparks, time = 0, titleZ = 0;
+  let best = +localStorage.getItem(BEST_KEY) || 0, newBest = false;
+  let input = { x: 0, y: 0, pressed: {} }, shakeX = 0, shakeY = 0;
+  const cam = { x: 0, y: 2.4, z: 0, pitch: 0.24 };
+  let startRow = 6;
+
+  function freshShip(row, lane) {
+    return { x: laneX(lane), y: 0, z: (row + 0.5) * RL, vx: 0, vy: 0, speed: START_SPEED, ground: true, coyote: 0, buffer: 0, boost: 0, bob: 0 };
+  }
+  function reset() {
+    newTrack();
+    ship = freshShip(startRow, MID);
+    lives = LIVES; score = 0; sector = 1; sectorFlash = 2.5; deadT = 0; shake = 0; flash = 0; sparks = [];
+    newBest = false;
+    cam.x = 0; cam.y = 2.4; cam.z = ship.z - 5.2;
+  }
+  newTrack(); sparks = []; ship = freshShip(startRow, MID); lives = LIVES; score = 0; sector = 1; sectorFlash = 0; shake = 0; flash = 0;
+
+  const maxSpeed = () => 13 + Math.min(8, (sector - 1) * 1.1);
+
+  function burst(x, y, z, n, spread, bright) {
+    for (let i = 0; i < n && sparks.length < 900; i++) {
+      const a = rnd(0, 6.283), b = Math.acos(rnd(-1, 1)), s = rnd(0.3, 1) * spread, life = rnd(0.4, 1.2);
+      sparks.push({ x, y, z, vx: Math.sin(b) * Math.cos(a) * s, vy: Math.sin(b) * Math.sin(a) * s + 1, vz: Math.cos(b) * s, life, max: life, b: bright * rnd(0.6, 1), g: 1 });
+    }
+  }
+
+  function die(crashed) {
+    if (state !== 'play') return;
+    state = 'dead'; deadT = 1.4; lives--;
+    if (crashed) { burst(ship.x, ship.y + 0.2, ship.z, 120, 5, 1); shake = 0.5; flash = 1; ship.hidden = true; }
+    G.rumble(crashed ? 400 : 250, crashed ? 1 : 0.5);
+  }
+
+  function respawn() {
+    // back up a couple of rows and lay a safe pad on the route's lane
+    const row = Math.max(Math.floor(ship.z / RL) - 4, Math.floor((cam.z + 3) / RL));
+    const info = track.get(row) || { pl: MID };
+    const lane = info.pl;
+    for (let r = row - 1; r <= row + 2; r++) {
+      const rr = track.get(r); if (!rr) continue;
+      for (let l = lane - 1; l <= lane + 1; l++) if (l >= 0 && l < LANES) rr.c[l] = cell(1);
+    }
+    ship = freshShip(row, lane);
+    ship.speed = START_SPEED - 1;
+    state = 'play';
+  }
+
+  function toggleUI() {
+    const ui = document.getElementById('ui');
+    ui.classList.toggle('hidden');
+    if (!ui.classList.contains('hidden') && state === 'play') state = 'paused';
+  }
+
+  function physics(dt) {
+    const s = ship;
+    // forward
+    const nz = s.z + s.speed * dt;
+    if (blocked(s.x, nz, s.y)) { die(true); return; }
+    s.z = nz;
+    // sideways: walls just stop you
+    const nx = s.x + s.vx * dt;
+    if (blocked(nx, s.z, s.y)) s.vx = 0; else s.x = nx;
+    // up and down
+    s.vy -= GRAV * dt;
+    let ny = s.y + s.vy * dt;
+    const sup = support(s.x, s.z, s.y);
+    const wasGround = s.ground;
+    s.ground = false;
+    if (sup !== null && ny <= sup && s.vy <= 0) {
+      if (!wasGround && s.vy < -6) { burst(s.x, sup + 0.05, s.z - 0.3, 10, 1.5, 0.6); G.rumble(60, 0.3); }
+      ny = sup; s.vy = 0; s.ground = true;
+    }
+    s.y = ny;
+    if (s.y < -9) die(false);
+  }
+
+  function update(dt, api) {
+    time += dt;
+    input = G.read();
+    const p = input.pressed;
+    if (p.select) toggleUI();
+    if (state === 'title' || state === 'over') {
+      if (p.start || p.a) { reset(); state = 'play'; G.read(); return; }
+    } else if (state === 'play' && p.start) state = 'paused';
+    else if (state === 'paused' && (p.start || p.a)) { state = 'play'; document.getElementById('ui').classList.add('hidden'); }
+
+    shake = Math.max(0, shake - dt);
+    shakeX = shake > 0 ? rnd(-1, 1) * shake * 0.15 : 0; shakeY = shake > 0 ? rnd(-1, 1) * shake * 0.15 : 0;
+    flash = Math.max(0, flash - dt * 2.5);
+    sectorFlash = Math.max(0, sectorFlash - dt);
+    if (state === 'paused') return;
+    const gs = api.p.gspeed, gdt = dt * gs;
+
+    if (state === 'play') {
+      const s = ship, top = maxSpeed();
+      // speed: up/down on the pad
+      if (input.y > 0.3) s.speed += 9 * gdt;
+      else if (input.y < -0.3) s.speed -= 12 * gdt;
+      if (s.boost > 0) { s.boost -= gdt; s.speed = Math.max(s.speed, top * 1.4); }
+      else if (s.speed > top) s.speed = Math.max(top, s.speed - 6 * gdt);
+      s.speed = Math.max(MIN_SPEED, s.speed);
+      // steering
+      const k = Math.min(1, gdt * 12);
+      s.vx += (input.x * 7 - s.vx) * k;
+      // jump: a press is remembered briefly, and you can still jump just after leaving an edge
+      if (p.a) s.buffer = 0.15;
+      s.buffer -= gdt; s.coyote = s.ground ? 0.09 : s.coyote - gdt;
+      if (s.buffer > 0 && (s.ground || s.coyote > 0)) { s.vy = JUMP_V; s.ground = false; s.coyote = 0; s.buffer = 0; }
+      // physics in small steps so nothing is skipped at speed
+      const n = Math.max(1, Math.ceil(s.speed * gdt / 0.2));
+      for (let i = 0; i < n && state === 'play'; i++) physics(gdt / n);
+      // tiles under the middle of the ship
+      if (state === 'play' && s.ground) {
+        const c = cellAt(Math.floor(s.x / LW + MID + 0.5), Math.floor(s.z / RL));
+        if (c && c.t === 'boost') { s.boost = 1.3; }
+        if (c && c.t === 'bounce') { s.vy = BOUNCE_V; s.ground = false; G.rumble(120, 0.5); }
+      }
+      s.bob += gdt * 5;
+      const rowNow = Math.floor(s.z / RL) - startRow;
+      if (rowNow > score) score = rowNow;
+      const sec = 1 + Math.floor(Math.max(0, Math.floor(s.z / RL)) / SECTOR_ROWS);
+      if (sec > sector) { sector = sec; sectorFlash = 2.5; }
+      // exhaust
+      if (Math.random() < gdt * 50) {
+        for (const side of [-1, 1]) sparks.push({ x: s.x + side * 0.22 + rnd(-0.03, 0.03), y: s.y + 0.14, z: s.z - 0.45, vx: rnd(-0.3, 0.3), vy: rnd(-0.1, 0.3), vz: -rnd(1, 3), life: 0.14, max: 0.14, b: s.boost > 0 ? 1 : 0.65, g: 0 });
+      }
+    } else if (state === 'dead') {
+      deadT -= dt;
+      if (!ship.hidden) { ship.vy -= GRAV * gdt; ship.y += ship.vy * gdt; ship.z += ship.speed * 0.6 * gdt; }
+      if (deadT <= 0) {
+        if (lives > 0) respawn();
+        else {
+          state = 'over';
+          if (score > best) { best = score; newBest = true; try { localStorage.setItem(BEST_KEY, String(best)); } catch (e) {} }
+        }
+      }
+    } else if (state === 'title') {
+      titleZ += 8 * dt;
+    }
+
+    // camera rides behind and above the ship
+    const ck = Math.min(1, dt * 6);
+    if (state === 'title') {
+      cam.z = titleZ; cam.x += (Math.sin(time * 0.3) * 1.2 - cam.x) * ck; cam.y = 2.6;
+    } else {
+      const fz = ship.z - 5.2;
+      cam.z = state === 'dead' || state === 'over' ? cam.z + (fz - cam.z) * Math.min(1, dt * 2) : fz;
+      cam.x += (ship.x * 0.75 - cam.x) * ck;
+      cam.y += (clamp(ship.y, -0.5, 3) + 2.3 - cam.y) * Math.min(1, dt * 4);
+    }
+
+    // keep the road built ahead, forget what's far behind
+    const camRow = Math.floor(cam.z / RL);
+    while (genRow < camRow + VIEW + 4) generate();
+    for (const r of track.keys()) if (r < camRow - 3) track.delete(r);
+
+    for (const s of sparks) {
+      s.x += s.vx * dt; s.y += s.vy * dt; s.z += s.vz * dt; s.life -= dt;
+      if (s.g) s.vy -= GRAV * 0.4 * dt;
+    }
+    sparks = sparks.filter(s => s.life > 0);
+  }
+
+  // =====================================================================
+  // Drawing
+  // =====================================================================
+  let cx = 0, cy = 0, cz = 0, cp = 1, sp = 0;    // camera for this frame
+  function toCam(x, y, z) {
+    const dx = x - cx, dy = y - cy, dz = z - cz;
+    return [dx, dy * cp + dz * sp, -dy * sp + dz * cp];
+  }
+  function clipNear(pts) {
+    const out = [];
+    for (let i = 0; i < pts.length; i++) {
+      const a = pts[i], b = pts[(i + 1) % pts.length], ai = a[2] >= NEAR, bi = b[2] >= NEAR;
+      if (ai) out.push(a);
+      if (ai !== bi) {
+        const t = (NEAR - a[2]) / (b[2] - a[2]);
+        out.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, NEAR]);
+      }
+    }
+    return out;
+  }
+  // draw a polygon given in camera space
+  function polyC(x, api, eye, pts, fill, stroke, lw) {
+    const c = clipNear(pts);
+    if (c.length < 2) return;
+    x.beginPath();
+    for (let i = 0; i < c.length; i++) {
+      const s = api.project(c[i][0], c[i][1], c[i][2], eye);
+      i ? x.lineTo(s[0], s[1]) : x.moveTo(s[0], s[1]);
+    }
+    if (c.length > 2) x.closePath();
+    if (fill) { x.fillStyle = fill; x.fill(); }
+    if (stroke) { x.strokeStyle = stroke; x.lineWidth = lw || 1; x.stroke(); }
+  }
+  const grey = v => { const g = Math.round(255 * clamp(v, 0, 1)); return `rgb(${g},${g},${g})`; };
+  const FOG_START = VIEW * RL * 0.45, FOG_END = VIEW * RL * 0.95;
+  const fogOf = z => clamp((FOG_END - z) / (FOG_END - FOG_START), 0, 1);
+
+  // one road box
+  function drawBox(x, api, eye, lane, row, c, fog) {
+    const x0 = laneX(lane) - LW / 2, x1 = x0 + LW, z0 = row * RL, z1 = z0 + RL;
+    const y1 = TOP[c.h], y0 = BASE;
+    const P = (a, b, d) => toCam(a, b, d);
+    const chk = (lane + row) % 2 ? 0.06 : 0;
+    const topV = (c.h === 1 ? 0.4 : c.h === 2 ? 0.6 : 0.78) + chk;
+    const edge = grey((topV + 0.35) * fog), lw = Math.max(1, 1.6 * fog);
+    const front = [P(x0, y0, z0), P(x1, y0, z0), P(x1, y1, z0), P(x0, y1, z0)];
+    if (cx < x0) polyC(x, api, eye, [P(x0, y0, z0), P(x0, y1, z0), P(x0, y1, z1), P(x0, y0, z1)], grey((topV * 0.45) * fog), grey(topV * 0.7 * fog), lw);
+    if (cx > x1) polyC(x, api, eye, [P(x1, y0, z0), P(x1, y0, z1), P(x1, y1, z1), P(x1, y1, z0)], grey((topV * 0.45) * fog), grey(topV * 0.7 * fog), lw);
+    if (cz < z0) polyC(x, api, eye, front, grey(topV * 0.62 * fog), edge, lw);
+    if (cy > y1) {
+      const ty = y1;
+      polyC(x, api, eye, [P(x0, ty, z0), P(x1, ty, z0), P(x1, ty, z1), P(x0, ty, z1)], grey(topV * fog), edge, lw);
+      if (c.t === 'boost') {
+        const g = grey(fog), mx = (x0 + x1) / 2, dz = 0.6;
+        for (const zz of [z0 + 0.45, z0 + 1.15]) {
+          polyC(x, api, eye, [P(x0 + 0.2, ty + 0.01, zz), P(mx, ty + 0.01, zz + dz), P(x1 - 0.2, ty + 0.01, zz), P(mx, ty + 0.01, zz + dz * 0.45)], g, null);
+        }
+      } else if (c.t === 'bounce') {
+        for (const [ins, v] of [[0.18, 1], [0.38, 0.4]]) {
+          polyC(x, api, eye, [P(x0 + ins, ty + 0.01, z0 + ins), P(x1 - ins, ty + 0.01, z0 + ins), P(x1 - ins, ty + 0.01, z1 - ins), P(x0 + ins, ty + 0.01, z1 - ins)], grey(v * fog), grey(fog), lw * 1.5);
+        }
+      }
+    }
+  }
+
+  // ---- ship ----
+  const SHIP_V = [[0, 0.16, 0.78], [-0.46, 0.1, -0.42], [0.46, 0.1, -0.42], [0, 0.38, -0.3], [0, 0.02, -0.46], [-0.2, 0.07, -0.46], [0.2, 0.07, -0.46]];
+  const SHIP_F = [[0, 1, 3], [0, 3, 2], [0, 4, 1], [0, 2, 4], [1, 4, 2, 3]];
+  function drawShip(x, api, eye) {
+    const s = ship, roll = -s.vx * 0.06, pitch = clamp(s.vy * 0.03, -0.3, 0.3);
+    const hover = 0.06 + (s.ground ? Math.sin(s.bob) * 0.025 : 0);
+    const cr = Math.cos(roll), sr = Math.sin(roll), cpp = Math.cos(pitch), spp = Math.sin(pitch);
+    const wv = SHIP_V.map(v => {
+      const x1 = v[0] * cr - v[1] * sr, y1 = v[0] * sr + v[1] * cr;
+      const y2 = y1 * cpp + v[2] * spp, z2 = -y1 * spp + v[2] * cpp;
+      return [s.x + x1, s.y + hover + y2, s.z + z2];
+    });
+    const cv = wv.map(v => toCam(v[0], v[1], v[2])), cc = toCam(s.x, s.y + 0.2, s.z - 0.1);
+    for (const f of SHIP_F) {
+      const a = cv[f[0]], b = cv[f[1]], c = cv[f[2]];
+      let n = norm(cross(sub(b, a), sub(c, a)));
+      const fc = [0, 1, 2].map(k => f.reduce((t, i) => t + cv[i][k], 0) / f.length);
+      if (dot(n, sub(fc, cc)) < 0) n = [-n[0], -n[1], -n[2]];
+      if (dot(n, fc) >= 0) continue;
+      // light in world space ~ camera space (small pitch)
+      const g = 0.25 + 0.75 * Math.max(0, dot(n, LIGHT));
+      polyC(x, api, eye, f.map(i => cv[i]), grey(g), grey(Math.min(1, g + 0.35)), 1.5);
+    }
+    // engines
+    const fl = 0.75 + 0.25 * Math.sin(time * 45);
+    for (const i of [5, 6]) {
+      const v = cv[i]; if (v[2] < NEAR) continue;
+      const e = api.project(v[0], v[1], v[2], eye), r = e[2] * (s.boost > 0 ? 0.11 : 0.07) * fl;
+      const grd = x.createRadialGradient(e[0], e[1], 0, e[0], e[1], r * 2);
+      grd.addColorStop(0, '#fff'); grd.addColorStop(0.35, 'rgba(255,255,255,.7)'); grd.addColorStop(1, 'rgba(255,255,255,0)');
+      x.fillStyle = grd; x.beginPath(); x.arc(e[0], e[1], r * 2, 0, 6.283); x.fill();
+    }
+  }
+  function drawShadow(x, api, eye) {
+    const s = ship, sup = support(s.x, s.z, s.y);
+    if (sup === null) return;
+    const h = s.y - sup, a = clamp(0.75 - h * 0.25, 0.15, 0.75), w = HW * (1 + h * 0.1), l = HL * (1 + h * 0.1), y = sup + 0.012;
+    polyC(x, api, eye, [toCam(s.x - w, y, s.z - l), toCam(s.x + w, y, s.z - l), toCam(s.x + w * 0.3, y, s.z + l * 1.4), toCam(s.x - w * 0.3, y, s.z + l * 1.4)], `rgba(0,0,0,${a})`, null);
+  }
+
+  function drawSpark(x, api, eye, s) {
+    const c = toCam(s.x, s.y, s.z);
+    if (c[2] < NEAR) return;
+    const q = api.project(c[0], c[1], c[2], eye), g = Math.round(255 * s.b * (s.life / s.max) * fogOf(c[2]));
+    if (g < 3) return;
+    const r = clamp(q[2] * 0.025, 0.8, 5);
+    x.fillStyle = `rgb(${g},${g},${g})`; x.fillRect(q[0] - r, q[1] - r, r * 2, r * 2);
+  }
+
+  // ---- backdrop: stars and a ringed planet far behind the screen ----
+  const STARS = [];
+  for (let i = 0; i < 260; i++) STARS.push([rnd(-1.6, 1.6), rnd(-0.5, 1), rnd(0.3, 1), rnd(0, 6.28)]);
+  function drawBackdrop(x, api, eye) {
+    const Z = 300, kx = Z * api.w / (2 * api.h * Demo.FL), ky = Z / (2 * Demo.FL);
+    for (const st of STARS) {
+      const q = api.project(st[0] * kx - cx * 0.5, st[1] * ky, Z, eye);
+      const g = Math.round(255 * st[2] * (0.75 + 0.25 * Math.sin(time * 2 + st[3])) * api.p.stars);
+      if (g < 3) continue;
+      const r = st[2] > 0.8 ? 2 : 1.3;
+      x.fillStyle = `rgb(${g},${g},${g})`; x.fillRect(q[0], q[1], r, r);
+    }
+    // planet
+    const pz = 160, c = api.project(-40 - cx * 0.3, 24, pz, eye), r = 22 * c[2], b = api.p.stars;
+    x.save();
+    x.beginPath(); x.arc(c[0], c[1], r, 0, 6.283); x.fillStyle = grey(0.1 * b); x.fill();
+    x.clip();
+    x.strokeStyle = grey(0.22 * b); x.lineWidth = 2;
+    for (let i = -3; i <= 3; i++) { x.beginPath(); x.ellipse(c[0], c[1] + i * r * 0.26, r, r * 0.06, 0, 0, 6.283); x.stroke(); }
+    x.restore();
+    x.beginPath(); x.arc(c[0], c[1], r, 0, 6.283); x.strokeStyle = grey(0.45 * b); x.lineWidth = 2; x.stroke();
+    x.beginPath(); x.ellipse(c[0], c[1], r * 1.9, r * 0.38, -0.25, 0.1, 3.04); x.strokeStyle = grey(0.55 * b); x.lineWidth = 3; x.stroke();
+  }
+
+  function text(x, s, px, y, size, g, align, pop) {
+    x.font = `700 ${size}px "Inter Tight", Inter, system-ui, sans-serif`;
+    x.textAlign = align || 'center'; x.textBaseline = 'middle';
+    x.fillStyle = `rgb(${g},${g},${g})`;
+    x.fillText(s, px + (pop || 0), y);
+  }
+
+  function drawHUD(x, eye, api) {
+    const W = api.w, H = api.h, m = Math.max(14, H * 0.03), fs = Math.max(16, Math.min(28, H * 0.035));
+    const pop = -eye * Math.max(3, H * 0.006);
+    const big = Math.min(W * 0.09, H * 0.12), small = Math.max(16, Math.min(26, H * 0.032));
+    const pad = input.pads && input.pads.length;
+    if (state !== 'title') {
+      text(x, 'DISTANCE ' + String(score).padStart(5, '0'), m, m + fs / 2, fs, 230, 'left');
+      text(x, 'SECTOR ' + sector, W / 2, m + fs / 2, fs, 170, 'center');
+      for (let i = 0; i < clamp(lives, 0, 6); i++) {
+        const ix = W - m - fs * 0.6 - i * fs * 1.5, iy = m + fs / 2;
+        x.fillStyle = '#e0e0e0';
+        x.beginPath(); x.moveTo(ix, iy - fs * 0.5); x.lineTo(ix + fs * 0.6, iy + fs * 0.45); x.lineTo(ix, iy + fs * 0.2); x.lineTo(ix - fs * 0.6, iy + fs * 0.45); x.closePath(); x.fill();
+      }
+      // speed bar
+      const bw = Math.min(260, W * 0.3), bh = Math.max(8, fs * 0.45), bx = m, by = H - m - bh;
+      const top = maxSpeed(), frac = clamp(ship.speed / (top * 1.4), 0, 1);
+      x.strokeStyle = '#888'; x.lineWidth = 1.5; x.strokeRect(bx, by, bw, bh);
+      x.fillStyle = ship.boost > 0 ? '#fff' : '#bbb'; x.fillRect(bx + 2, by + 2, (bw - 4) * frac, bh - 4);
+      x.fillStyle = '#666'; x.fillRect(bx + bw / 1.4 - 1, by - 3, 2, bh + 6);
+      text(x, ship.boost > 0 ? 'BOOST' : 'SPEED', bx, by - fs * 0.6, fs * 0.7, 170, 'left');
+    }
+    if (state === 'title') {
+      text(x, 'VOID RUNNER', W / 2, H * 0.3, big, 255, 'center', pop);
+      text(x, 'Steer, jump the gaps, land on the blocks', W / 2, H * 0.3 + big * 0.85, small, 190);
+      const blink = Math.floor(time * 2) % 2 === 0 ? 255 : 140;
+      text(x, pad ? 'Press START or A' : 'Press Enter or Z  ·  press a pad button to wake your gamepad', W / 2, H * 0.58, small * 1.1, blink);
+      text(x, 'D-pad / arrows: left-right steer, up-down speed   ·   A / Z / Space jump   ·   Start / Enter pause   ·   Select / H settings', W / 2, H * 0.58 + small * 2, small * 0.75, 150);
+      text(x, 'Best ' + best + (pad ? '   ·   Gamepad ready' : ''), W / 2, H - m - small, small * 0.8, 130);
+    } else if (state === 'paused') {
+      text(x, 'PAUSED', W / 2, H * 0.4, big * 0.8, 255, 'center', pop);
+      text(x, 'Start or A to carry on  ·  Select for settings', W / 2, H * 0.4 + big * 0.75, small, 180);
+    } else if (state === 'over') {
+      text(x, 'GAME OVER', W / 2, H * 0.34, big, 255, 'center', pop);
+      text(x, (newBest ? 'New best! ' : '') + 'Distance ' + score + '   ·   Best ' + best, W / 2, H * 0.34 + big * 0.85, small * 1.1, 220);
+      if (Math.floor(time * 2) % 2 === 0) text(x, 'Press START to run again', W / 2, H * 0.58, small * 1.1, 230);
+    } else if (sectorFlash > 0 && state === 'play') {
+      const g = Math.round(255 * Math.min(1, sectorFlash));
+      text(x, 'SECTOR ' + sector, W / 2, H * 0.3, big * 0.7, g, 'center', pop);
+    }
+  }
+
+  function draw(x, eye, api) {
+    cx = cam.x + shakeX; cy = cam.y + shakeY; cz = cam.z; cp = Math.cos(cam.pitch); sp = Math.sin(cam.pitch);
+    drawBackdrop(x, api, eye);
+
+    x.lineJoin = 'round'; x.lineCap = 'round';
+    const r0 = Math.floor((cz + NEAR) / RL) - 1, r1 = r0 + VIEW;
+    const showShip = state !== 'title' && state !== 'over' && !(state === 'dead' && ship.hidden);
+    const shipRow = showShip ? Math.floor(ship.z / RL) : null;
+    // sparks bucketed by row so they sort with the road
+    const buckets = new Map();
+    for (const s of sparks) { const r = clamp(Math.floor(s.z / RL), r0, r1); (buckets.get(r) || buckets.set(r, []).get(r)).push(s); }
+    for (let r = r1; r >= r0; r--) {
+      const row = track.get(r);
+      if (row) {
+        const fog = fogOf(toCam(0, 0, r * RL)[2]);
+        if (fog > 0.01) {
+          const order = [];
+          for (let l = 0; l < LANES; l++) if (row.c[l]) order.push(l);
+          order.sort((a, b) => Math.abs(laneX(b) - cx) - Math.abs(laneX(a) - cx));
+          for (const l of order) drawBox(x, api, eye, l, r, row.c[l], fog);
+        }
+      }
+      if (r === shipRow) { drawShadow(x, api, eye); drawShip(x, api, eye); }
+      const b = buckets.get(r);
+      if (b) for (const s of b) drawSpark(x, api, eye, s);
+    }
+
+    if (flash > 0) { x.fillStyle = `rgba(255,255,255,${flash * 0.35})`; x.fillRect(0, 0, api.w, api.h); }
+    drawHUD(x, eye, api);
+  }
+
+  Demo.run({
+    key: 'runner',
+    static: true,
+    defaults: { conv: 6 },
+    controls: [
+      { id: 'gspeed', label: 'Game speed', min: 0.5, max: 1.5, step: 0.05, value: 1, fmt: v => Math.round(v * 100) + '%' },
+      { id: 'stars', label: 'Backdrop brightness', min: 0, max: 1, step: 0.05, value: 0.8, fmt: v => Math.round(v * 100) + '%' },
+    ],
+    update, draw,
+  });
+
+  // for tests
+  window.game = {
+    get state() { return state; }, set state(v) { state = v; },
+    get ship() { return ship; }, set lives(v) { lives = v; }, get track() { return track; }, get score() { return score; }, get lives() { return lives; },
+    get cam() { return cam; }, reset, cellAt,
+  };
+}
+</script>
+</body>
+</html>
